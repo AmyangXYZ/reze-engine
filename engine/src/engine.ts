@@ -44,6 +44,7 @@ import {
   type SimClock,
 } from "./effect-schedule"
 import { parentKeySpan, type ModelParentKey } from "./parent-keys"
+import { EYE_STENCIL_BITS, EYE_STENCIL_REFERENCE, NO_EYE_BIT, onEyeBit } from "./eye-stencil"
 import { JellyEyes, clampStrength, clearJellyEyes, type JellyEyeOptions } from "./jelly-eyes"
 import { NativeHost } from "./unity/host"
 import { NativeLooks, type NativeLook } from "./unity/looks"
@@ -1168,6 +1169,9 @@ interface ModelInstance {
    *  faint over-eyes pass). Off, her hair covers them as any surface would —
    *  see setModelSeeThroughHair. */
   seeThroughHair: boolean
+  /** Its bit in the eye stencil, or NO_EYE_BIT (eye-stencil.ts): assigned as
+   *  the bundles are recorded. */
+  eyeBit: number
   basePath: string
   assetReader: AssetReader
   gpuBuffers: GPUBuffer[]
@@ -2533,9 +2537,6 @@ export class Engine {
   private get depthClear(): number {
     return this.reversedZ ? 0 : 1
   }
-  /** Stencil value stamped by eye draws so hair can stencil-test against it and
-   *  alpha-blend a second pass over eye silhouette pixels (see-through-hair effect). */
-  private static readonly STENCIL_EYE_VALUE = 1
   /** Aux MRT alongside HDR color. Three channels:
    *   .r — bloom mask (1 = model geometry, 0 = ground; sampled by bloom blit to gate prefilter).
    *   .g — accumulated alpha (the channel that used to live in hdr.a before the HDR format
@@ -3185,6 +3186,8 @@ export class Engine {
   // Model pipelines' descriptors, and the single-sided twins built from them —
   // one per pipeline per view (see sidedPipeline).
   private readonly pipelineDescs = new WeakMap<GPURenderPipeline, GPURenderPipelineDescriptor>()
+  /** A stencilled pipeline's twin per eye bit; null while it builds. */
+  private readonly eyeBitPipelines = new WeakMap<GPURenderPipeline, Map<number, GPURenderPipeline | null>>()
   private readonly singleSided = new WeakMap<GPURenderPipeline, GPURenderPipeline>()
   private readonly singleSidedMirror = new WeakMap<GPURenderPipeline, GPURenderPipeline>()
   /** Twins whose async build is in flight, so a draw asks for each once. */
@@ -4671,7 +4674,7 @@ export class Engine {
     // than passed — same as the scene pass, which is built once too.
     this.mirrorPassDescriptor.timestampWrites = this.stamps("mirror")
     const pass = encoder.beginRenderPass(this.mirrorPassDescriptor)
-    pass.setStencilReference(Engine.STENCIL_EYE_VALUE)
+    pass.setStencilReference(EYE_STENCIL_REFERENCE)
     const bundles: GPURenderBundle[] = []
     if (this.mirrorOpaqueBundle) bundles.push(this.mirrorOpaqueBundle)
     if (this.mirrorTransparentBundle) bundles.push(this.mirrorTransparentBundle)
@@ -9450,7 +9453,7 @@ export class Engine {
           ...prepassDesc.depthStencil,
           stencilFront: { compare: "not-equal", failOp: "keep", depthFailOp: "keep", passOp: "keep" },
           stencilBack: { compare: "not-equal", failOp: "keep", depthFailOp: "keep", passOp: "keep" },
-          stencilReadMask: 0xff,
+          stencilReadMask: 0x01,
           stencilWriteMask: 0,
         },
         fragment: {
@@ -9816,12 +9819,12 @@ export class Engine {
         depthBias: this.reversedZ ? -4 : 4,
         depthBiasSlopeScale: 0,
         depthBiasClamp: 0,
-        // Skip fragments where the eye stamped stencil=EYE_VALUE. Those pixels are owned by
+        // Skip fragments where her own eye stamped her bit (eye-stencil.ts). Those pixels are owned by
         // the see-through-hair blend (hair-over-eyes), so letting the outline's near-black
         // edge color overwrite them would re-introduce the dark almond we just killed.
         stencilFront: { compare: "not-equal", failOp: "keep", depthFailOp: "keep", passOp: "keep" },
         stencilBack: { compare: "not-equal", failOp: "keep", depthFailOp: "keep", passOp: "keep" },
-        stencilReadMask: 0xff,
+        stencilReadMask: 0x01,
         stencilWriteMask: 0,
       },
     }
@@ -12246,7 +12249,7 @@ export class Engine {
           stencilStoreOp: "discard",
         },
       })
-      pass.setStencilReference(Engine.STENCIL_EYE_VALUE)
+      pass.setStencilReference(EYE_STENCIL_REFERENCE)
       for (const inst of this.modelInstances.values()) {
         if (!inst.isStage || !inst.model.drawn) continue
         this.setModelDrawState(pass, inst)
@@ -15014,7 +15017,8 @@ export class Engine {
   /**
    * See-through hair: her eyes show faintly through the hair over them, as in
    * MMD toon looks — the eye stamps the stencil, the hair skips the stamp and a
-   * second, faint hair pass draws over it. On by default. Off, the eye draws
+   * second, faint hair pass draws over it. Each model's hair makes way for its
+   * own eyes alone. On by default. Off, the eye draws
    * without the stamp and her hair covers it like any surface. Only eye- and
    * hair-class groups take part, so it changes nothing on a model without them.
    */
@@ -15950,6 +15954,7 @@ export class Engine {
       return
     }
 
+    this.assignEyeBits()
     const camView = this.sceneView("camera")
     const opaque = this.device.createRenderBundleEncoder({ label: "opaque phase", ...scene })
     this.forEachInstance((inst) => this.renderModelOpaqueDepth(opaque, inst, camView))
@@ -16001,6 +16006,16 @@ export class Engine {
     })
     this.castShadowBundle = cast.finish({ label: "stage cast shadow pass" })
     this.bundleRecords++
+  }
+
+  /** Each model with see-through hair gets a bit of the stencil. Hair alone
+   *  counts: its eye group may still be compiling. */
+  private assignEyeBits(): void {
+    let next = 0
+    this.forEachInstance((inst) => {
+      const takesPart = inst.seeThroughHair && [...inst.styleGroups.values()].some((g) => g.renderClass !== "auto")
+      inst.eyeBit = takesPart ? next++ % EYE_STENCIL_BITS : NO_EYE_BIT
+    })
   }
 
   /** The two query slots for a pass, or undefined where the device has no
@@ -16548,6 +16563,7 @@ export class Engine {
       castShadow: true,
       jellyEyes: null,
       seeThroughHair: true,
+      eyeBit: NO_EYE_BIT,
       basePath,
       assetReader,
       gpuBuffers,
@@ -17374,8 +17390,8 @@ export class Engine {
     }
 
     // Sort so the opaque bucket is emitted in the order the stencil-based see-through-hair
-    // effect requires: {non-hair, non-eye} → {eye} → {hair}. Eye writes stencil=EYE_VALUE;
-    // hair stencil-tests "not equal" and skips eye pixels; the follow-up hairOverEyes pass
+    // effect requires: {non-hair, non-eye} → {eye} → {hair}. Eye writes its model's stencil
+    // bit; hair stencil-tests "not equal" and skips eye pixels; the follow-up hairOverEyes pass
     // re-fills them alpha-blended. sortDrawCalls also (re)builds shadowDrawCalls. All draws
     // are ungrouped at setup, so the rank comes from the preset; applyStyleGroups re-sorts
     // by render-class when groups are assigned. Array.sort is stable → PMX order preserved
@@ -19224,7 +19240,7 @@ export class Engine {
     // Pass state the bundles cannot carry, set once for both of them:
     // GPURenderBundleEncoder has no setStencilReference, and this is a constant
     // anyway — eye writes it, hair tests not-equal, hairOverEyes tests equal.
-    pass.setStencilReference(Engine.STENCIL_EYE_VALUE)
+    pass.setStencilReference(EYE_STENCIL_REFERENCE)
     if (this.opaqueBundle) pass.executeBundles([this.opaqueBundle])
     // Re-asserted after the bundle, not merely set once before it.
     //
@@ -19233,20 +19249,20 @@ export class Engine {
     // the first place. But "cannot carry" and "cannot disturb" are different
     // claims, and only the first is specified. Everything below this line that
     // stencil-tests (hair at not-equal, outline hulls at not-equal) reads a
-    // reference of 0 instead of 1 if a replay resets it, and not-equal against 0
+    // reference of 0 instead of 0xff if a replay resets it, and not-equal against 0
     // is FALSE for the cleared buffer — every such fragment silently rejected.
     // One redundant word against a whole class of invisible failure.
-    pass.setStencilReference(Engine.STENCIL_EYE_VALUE)
+    pass.setStencilReference(EYE_STENCIL_REFERENCE)
     // The models dressed in the game's materials, and the game's character
     // passes after them (unity/looks.ts). They set their own stencil
     // references, so the engine's is put back after.
     if (this.nativeLooks?.size) {
       this.nativeLooks.drawOpaque(pass)
-      pass.setStencilReference(Engine.STENCIL_EYE_VALUE)
+      pass.setStencilReference(EYE_STENCIL_REFERENCE)
     }
     if (this.nativeStage && this.nativeHost) {
       this.nativeStage.drawOpaque(pass, this.nativeHost, this.nativeGlobals, this.nativeFrameTextures(), this.eyeArray())
-      pass.setStencilReference(Engine.STENCIL_EYE_VALUE)
+      pass.setStencilReference(EYE_STENCIL_REFERENCE)
     }
     if (this.hasGround) this.renderGround(pass)
     // After the ground for the same early-z reason, and before the transparent
@@ -19281,11 +19297,11 @@ export class Engine {
     this.forEachInstance((inst) => this.renderModelTransparentPhase(pass, inst, camView))
     if (this.nativeStage && this.nativeHost) {
       this.nativeStage.drawTransparent(pass, this.nativeHost, this.nativeGlobals, this.nativeFrameTextures(), this.eyeArray())
-      pass.setStencilReference(Engine.STENCIL_EYE_VALUE)
+      pass.setStencilReference(EYE_STENCIL_REFERENCE)
     }
     if (this.nativeLooks?.size) {
       this.nativeLooks.drawTransparent(pass)
-      pass.setStencilReference(Engine.STENCIL_EYE_VALUE)
+      pass.setStencilReference(EYE_STENCIL_REFERENCE)
     }
     // Last in the pass: depth-tested against everything drawn above, so a
     // particle behind the character is simply hidden, and still inside the HDR
@@ -20540,7 +20556,7 @@ export class Engine {
         ...plainDepth,
         stencilFront: { compare: "not-equal", failOp: "keep", depthFailOp: "keep", passOp: "keep" },
         stencilBack: { compare: "not-equal", failOp: "keep", depthFailOp: "keep", passOp: "keep" },
-        stencilReadMask: 0xff,
+        stencilReadMask: 0x01,
         stencilWriteMask: 0,
       }
     } else if (renderClass === "hair" && overEyes) {
@@ -20551,7 +20567,7 @@ export class Engine {
         depthCompare: this.depthAhead,
         stencilFront: { compare: "equal", failOp: "keep", depthFailOp: "keep", passOp: "keep" },
         stencilBack: { compare: "equal", failOp: "keep", depthFailOp: "keep", passOp: "keep" },
-        stencilReadMask: 0xff,
+        stencilReadMask: 0x01,
         stencilWriteMask: 0,
       }
     } else if (renderClass === "eye" && !overEyes) {
@@ -20567,8 +20583,8 @@ export class Engine {
         // scene, so it is deliberately not done here.
         stencilFront: { compare: "always", failOp: "keep", depthFailOp: "keep", passOp: "replace" },
         stencilBack: { compare: "always", failOp: "keep", depthFailOp: "keep", passOp: "replace" },
-        stencilReadMask: 0xff,
-        stencilWriteMask: 0xff,
+        stencilReadMask: 0x01,
+        stencilWriteMask: 0x01,
       }
     }
     const desc: GPURenderPipelineDescriptor = {
@@ -20803,6 +20819,39 @@ export class Engine {
     return pipeline
   }
 
+  /**
+   * The pipeline a model's draw should use once its eye stencil bit is
+   * honoured. Built like the single-sided twins: never on the draw path, with
+   * the pipeline it twins standing in until it lands.
+   */
+  private eyeBitPipeline(pipeline: GPURenderPipeline, inst: ModelInstance): GPURenderPipeline {
+    const bit = inst.eyeBit
+    const desc = this.pipelineDescs.get(pipeline)
+    // Bit 0 is what the pipelines are built on.
+    if (bit === 0 || !desc?.depthStencil?.stencilFront) return pipeline
+    let twins = this.eyeBitPipelines.get(pipeline)
+    if (!twins) this.eyeBitPipelines.set(pipeline, (twins = new Map()))
+    const twin = twins.get(bit)
+    if (twin !== undefined) return twin ?? pipeline
+    twins.set(bit, null)
+    const own: GPURenderPipelineDescriptor = {
+      ...desc,
+      label: `${desc.label ?? "pipeline"} (eye bit ${bit})`,
+      depthStencil: onEyeBit(desc.depthStencil, bit),
+    }
+    this.cachedRenderPipeline(own).then(
+      async (built) => {
+        if (!this.pipelineDescs.has(built)) this.pipelineDescs.set(built, own)
+        await this.buildSidedTwin(built, false)
+        twins.set(bit, built)
+        this.bundlesDirty = true
+      },
+      // Remembered as itself, so the draw stops asking.
+      () => twins.set(bit, pipeline),
+    )
+    return pipeline
+  }
+
   // Pipeline for a material draw call: its group's compiled pipeline when grouped, else
   // the neutral base (ungrouped materials render the default graph). Transparent-bucket
   // draws on the CAST use the SAME depth-write-on pipeline — babylon-mmd's
@@ -20914,7 +20963,7 @@ export class Engine {
         bound = true
       }
       const mirrored = view.args === "mirror"
-      const pipeline = this.sidedPipeline(this.pipelineForDrawCall(inst, draw, mirrored), draw, mirrored)
+      const pipeline = this.sidedPipeline(this.eyeBitPipeline(this.pipelineForDrawCall(inst, draw, mirrored), inst), draw, mirrored)
       if (pipeline !== currentPipeline) {
         pass.setPipeline(pipeline)
         currentPipeline = pipeline
@@ -20933,7 +20982,7 @@ export class Engine {
     // stays bound.
     if (outlined.length) {
       const mirrored = view.args === "mirror"
-      pass.setPipeline(mirrored ? this.outlineMirrorPipeline : this.outlinePipeline)
+      pass.setPipeline(this.eyeBitPipeline(mirrored ? this.outlineMirrorPipeline : this.outlinePipeline, inst))
       pass.setBindGroup(0, mirrored ? this.outlineMirrorPerFrameBindGroup : this.outlinePerFrameBindGroup)
       // Slot 3: the hull's smoothed normals + edge scale. Only the outline
       // pipeline reads it; the others leave the slot alone.
@@ -21051,7 +21100,7 @@ export class Engine {
     let bound: GPURenderPipeline | null = null
     for (const draw of inst.drawCalls) {
       if (draw.type !== "opaque" || !this.isHairDraw(inst, draw)) continue
-      const pipeline = this.sidedPipeline(this.hairPrimePipeline, draw, view.args === "mirror")
+      const pipeline = this.sidedPipeline(this.eyeBitPipeline(this.hairPrimePipeline, inst), draw, view.args === "mirror")
       if (bound !== pipeline) {
         pass.setPipeline(pipeline)
         if (!bound) {
@@ -21219,7 +21268,7 @@ export class Engine {
 
   /**
    * Second hair pass for the see-through-hair effect. Re-draws every hair-class grouped
-   * opaque draw with its compiled over-eyes pipeline — stencil-matched to `EYE_VALUE`,
+   * opaque draw with its compiled over-eyes pipeline — stencil-matched to her own eyes,
    * `IS_OVER_EYES=true` (25% alpha), depth-write off. Ungrouped materials are neutral and
    * never participate.
    */
@@ -21238,7 +21287,7 @@ export class Engine {
       if (draw.type !== type) continue
       const hairOverEyes = this.overEyesPipelineFor(inst, draw)
       if (!hairOverEyes) continue
-      const overEyes = this.sidedPipeline(hairOverEyes, draw, view.args === "mirror")
+      const overEyes = this.sidedPipeline(this.eyeBitPipeline(hairOverEyes, inst), draw, view.args === "mirror")
       if (!bound) {
         pass.setBindGroup(0, view.perFrame)
         pass.setBindGroup(1, inst.mainPerInstanceBindGroup)
