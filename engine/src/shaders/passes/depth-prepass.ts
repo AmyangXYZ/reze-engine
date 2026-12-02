@@ -85,9 +85,10 @@ struct VSOut {
   var pos4 = vec4f(position, 1.0);
   if (objectLight.jelly[0].w > 0.0) { pos4 = vec4f(rzJellyVertex(position, joints0, w), 1.0); }
   var skinned = vec4f(0.0);
-  for (var i = 0u; i < 4u; i++) {
-    skinned += (skinMats[joints0[i]] * pos4) * w[i];
-  }
+  skinned += (skinMats[joints0[0]] * pos4) * w[0];
+  skinned += (skinMats[joints0[1]] * pos4) * w[1];
+  skinned += (skinMats[joints0[2]] * pos4) * w[2];
+  skinned += (skinMats[joints0[3]] * pos4) * w[3];
   var o: VSOut;
   o.position = camera.projection * camera.view * vec4f(skinned.xyz, 1.0);
   o.uv = uv;

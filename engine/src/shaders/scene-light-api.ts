@@ -76,14 +76,17 @@ export const sunShadowWgsl = (p: string, map: string, sampler: string, vp: strin
 const ${p}Tiles = array<vec2f, ${n}>(${tiles});
 
 fn ${p}Locate(q: vec3f) -> vec4f {
-  for (var i = 0u; i < ${n}u; i++) {
-    let c = ${vp}[i] * vec4f(q, 1.0);
+  // One block per cascade. Straight-line, no loop: Safari on Apple GPU family 9 guards every WGSL loop with a volatile counter.
+${SHADOW_CASCADES.map(
+  (_, i) => `  {
+    let c = ${vp}[${i}] * vec4f(q, 1.0);
     let ndc = c.xyz / max(c.w, 1e-6);
     if (all(abs(ndc.xy) < vec2f(${SHADOW_MARGIN})) && ndc.z > 0.0 && ndc.z < 1.0) {
-      let uv = ${p}Tiles[i] + vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) * ${scale};
-      return vec4f(uv, ndc.z, f32(i));
+      let uv = ${p}Tiles[${i}] + vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) * ${scale};
+      return vec4f(uv, ndc.z, ${i}.0);
     }
-  }
+  }`,
+).join("\n")}
   return vec4f(0.0, 0.0, 0.0, -1.0);
 }
 

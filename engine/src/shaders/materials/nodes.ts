@@ -1476,8 +1476,9 @@ fn rzLampsSpecular(p: vec3f, n: vec3f, v: vec3f, roughness: f32) -> vec3f {
   // One walk, one call site (see _rzLampWalkStart): the grid's lamps for this
   // cell, then the effects'.
   var walk = _rzLampWalkStart(p);
-  loop {
-    let i = _rzLampWalkNext(&walk);
+  for (var step = 0u; step < RZ_LAMP_WALK_STEPS; step = step + 1u) {
+    walk = _rzLampWalkNext(walk);
+    let i = walk.i;
     if (i == RZ_LAMP_WALK_END) { break; }
     let one = _rzLampOne(i, p, n, v, roughness);
     d = d + one.d;
@@ -1539,8 +1540,9 @@ fn rz_additional_lights(p: vec3f, n: vec3f, v: vec3f, e: f32) -> _RzLampPair {
   var acc = _RzLampPair(vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0));
   // One walk, one call site (see _rzLampWalkStart in lights.ts).
   var walk = _rzLampWalkStart(p);
-  loop {
-    let i = _rzLampWalkNext(&walk);
+  for (var step = 0u; step < RZ_LAMP_WALK_STEPS; step = step + 1u) {
+    walk = _rzLampWalkNext(walk);
+    let i = walk.i;
     if (i == RZ_LAMP_WALK_END) { break; }
     let one = _rzAddLightOne(i, p, n, v, e);
     acc.d = acc.d + one.d;

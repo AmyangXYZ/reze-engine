@@ -3290,6 +3290,8 @@ export class Engine {
   private pickDepthTexture!: GPUTexture
   private pickReadbackBuffer!: GPUBuffer
   private pendingPick: { x: number; y: number } | null = null
+  /** A pick's readback is mapped or mapping. */
+  private pickReading = false
 
   private modelInstances = new Map<string, ModelInstance>()
   private materialSampler!: GPUSampler
@@ -4906,6 +4908,7 @@ export class Engine {
     ] as const) {
       wrap(name)
     }
+    const submitLabels = new WeakMap<GPUCommandBuffer, string>()
     const createEncoder = device.createCommandEncoder.bind(device)
     device.createCommandEncoder = (desc?: GPUCommandEncoderDescriptor) => {
       const encoder = createEncoder(desc)
@@ -4917,9 +4920,20 @@ export class Engine {
       const finish = encoder.finish.bind(encoder)
       encoder.finish = (d) => {
         const label = `${desc?.label ?? "encoder"} [${passes.join(", ")}]`
-        return scoped<GPUCommandBufferDescriptor | undefined, GPUCommandBuffer>("finish", () => finish(d))({ label })
+        const buffer = scoped<GPUCommandBufferDescriptor | undefined, GPUCommandBuffer>("finish", () => finish(d))({ label })
+        submitLabels.set(buffer, label)
+        return buffer
       }
       return encoder
+    }
+    // A frame the queue refuses is a frame not drawn: the canvas shows through
+    // for that one frame.
+    const submit = device.queue.submit.bind(device.queue)
+    device.queue.submit = (buffers) => {
+      const list = [...buffers]
+      scoped<{ label: string }, void>("submit", () => submit(list))({
+        label: list.map((b) => submitLabels.get(b) ?? "encoder").join(" + "),
+      })
     }
   }
 
@@ -13113,9 +13127,22 @@ export class Engine {
   runRenderLoop(callback?: () => void) {
     this.renderLoopCallback = callback || null
 
+    // At most two frames with the GPU at once. Chrome holds requestAnimationFrame
+    // back while the GPU is behind; Safari does not, so a scene the GPU draws in
+    // 30ms was handed a frame every 16ms and the queue grew: each picture
+    // reached the screen late by however deep the queue was at the time, which
+    // is an orbit that stutters and steps back. A tick that finds two frames
+    // still in flight draws nothing and the next one draws the newest state.
+    let inFlight = 0
+    const landed = () => void inFlight--
     const loop = () => {
       this.animationFrameId = requestAnimationFrame(loop)
+      if (inFlight >= 2) return
       this.render()
+      if (this.device) {
+        inFlight++
+        this.device.queue.onSubmittedWorkDone().then(landed, landed)
+      }
       if (this.renderLoopCallback) {
         this.renderLoopCallback()
       }
@@ -19356,7 +19383,9 @@ export class Engine {
     if (this.overlayActive()) this.renderOverlayPass(encoder, swapchainView)
     if (this.gizmoEnabled && this.selectedBone && hasModels) this.renderGizmoPass(encoder, swapchainView)
 
-    const pick = this.pendingPick
+    // One readback at a time: a frame that copies into the buffer while the
+    // last pick still has it mapped is refused whole. The pick waits a frame.
+    const pick = this.pickReading ? null : this.pendingPick
     if (pick && hasModels) this.renderPickPass(encoder)
 
     // Last thing encoded: every timed pass has run by here.
@@ -19371,7 +19400,10 @@ export class Engine {
     if (pick) {
       this.pendingPick = null
       const dpr = window.devicePixelRatio || 1
-      this.resolvePickResult(pick.x / dpr, pick.y / dpr)
+      this.pickReading = true
+      void this.resolvePickResult(pick.x / dpr, pick.y / dpr)
+        .catch(() => {})
+        .finally(() => (this.pickReading = false))
     }
 
     // Feed the true vsync-to-vsync interval (the wall delta, before the time

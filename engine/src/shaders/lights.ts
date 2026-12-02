@@ -411,6 +411,7 @@ fn rzLightCone(i: u32) -> vec2f { return vec2f(_rzLightVec(i, 2u).w, _rzLightVec
  *  a float — see the layout. */
 fn _rzLightReaches(i: u32) -> bool { return ((${layers}) & ~_rzLights[${R}u + i * ${S}u + 3u].y) != 0u; }
 
+
 /** The document lamps that can reach p — 256 bits, lamps 0..127 in .lo and
  *  128..255 in .hi: its grid cell's, or the outside mask beyond the grid.
  *  Written so a NaN position fails the inside test. */
@@ -436,47 +437,60 @@ fn _rzLightCellMask(p: vec3f) -> _RzLampMask {
  * twice over (diffuse and specular), and spent ~85% of its compile on them
  * (4.4 s of a material's compile on Windows, and it is every material).
  *
- * Use: \`var w = _rzLampWalkStart(p); loop { let i = _rzLampWalkNext(&w);
+ * Use: \`var walk = _rzLampWalkStart(p); for (var s = 0u; s < RZ_LAMP_WALK_STEPS;
+ * s = s + 1u) { walk = _rzLampWalkNext(walk); let i = walk.i;
  * if (i == RZ_LAMP_WALK_END) { break; } … }\`.
+ *
+ * Plain values throughout: the state goes in and comes back by value, the
+ * mask stays two vec4u, and every loop counts to a bound. Safari 26.6 on Mac
+ * and iPad compiled a walk built on a pointer parameter, an array in the
+ * struct and loops left by return without a word, and drew no model.
  */
 const RZ_LAMP_WALK_END: u32 = 0xffffffffu;
-struct _RzLampWalk { words: array<u32, 8>, w: u32, bits: u32, next: u32, count: u32 };
+const RZ_LAMP_WALK_STEPS: u32 = RZ_MAX_LIGHTS + 1u;
+struct _RzLampWalk { lo: vec4u, hi: vec4u, w: u32, bits: u32, next: u32, count: u32, i: u32 };
 fn _rzLampWalkStart(p: vec3f) -> _RzLampWalk {
   var walk: _RzLampWalk;
   let docs = _rzLightDocCount();
   walk.count = rzLightCount();
   walk.next = docs;
-  // w = 8: no document words to read
-  walk.w = 8u;
+  walk.lo = vec4u(0u);
+  walk.hi = vec4u(0u);
+  // w = 7: no document words left to read
+  walk.w = 7u;
   walk.bits = 0u;
+  walk.i = RZ_LAMP_WALK_END;
   if (docs > 0u) {
     let m = _rzLightCellMask(p);
-    walk.words = array<u32, 8>(m.lo.x, m.lo.y, m.lo.z, m.lo.w, m.hi.x, m.hi.y, m.hi.z, m.hi.w);
+    walk.lo = m.lo;
+    walk.hi = m.hi;
     walk.w = 0u;
-    walk.bits = walk.words[0];
+    walk.bits = m.lo.x;
   }
   return walk;
 }
-fn _rzLampWalkNext(walk: ptr<function, _RzLampWalk>) -> u32 {
-  loop {
-    if ((*walk).bits != 0u) {
-      let i = (*walk).w * 32u + firstTrailingBit((*walk).bits);
-      (*walk).bits = (*walk).bits & ((*walk).bits - 1u);
-      return i;
-    }
-    if ((*walk).w < 7u) {
-      (*walk).w = (*walk).w + 1u;
-      (*walk).bits = (*walk).words[(*walk).w];
-      continue;
-    }
-    (*walk).w = 8u;
-    if ((*walk).next < (*walk).count) {
-      let i = (*walk).next;
-      (*walk).next = (*walk).next + 1u;
-      return i;
-    }
-    return RZ_LAMP_WALK_END;
+fn _rzLampWalkNext(prev: _RzLampWalk) -> _RzLampWalk {
+  var walk = prev;
+  // On to the next word with a lamp in it: a line a word, no loop inside the
+  // walk's own (Safari on Apple GPU family 9 guards every WGSL loop with a
+  // volatile counter, and this ran once per lamp per pixel).
+  if (walk.bits == 0u && walk.w < 1u) { walk.w = 1u; walk.bits = walk.lo.y; }
+  if (walk.bits == 0u && walk.w < 2u) { walk.w = 2u; walk.bits = walk.lo.z; }
+  if (walk.bits == 0u && walk.w < 3u) { walk.w = 3u; walk.bits = walk.lo.w; }
+  if (walk.bits == 0u && walk.w < 4u) { walk.w = 4u; walk.bits = walk.hi.x; }
+  if (walk.bits == 0u && walk.w < 5u) { walk.w = 5u; walk.bits = walk.hi.y; }
+  if (walk.bits == 0u && walk.w < 6u) { walk.w = 6u; walk.bits = walk.hi.z; }
+  if (walk.bits == 0u && walk.w < 7u) { walk.w = 7u; walk.bits = walk.hi.w; }
+  if (walk.bits != 0u) {
+    walk.i = walk.w * 32u + firstTrailingBit(walk.bits);
+    walk.bits = walk.bits & (walk.bits - 1u);
+  } else if (walk.next < walk.count) {
+    walk.i = walk.next;
+    walk.next = walk.next + 1u;
+  } else {
+    walk.i = RZ_LAMP_WALK_END;
   }
+  return walk;
 }
 
 /**
@@ -574,8 +588,9 @@ fn _rzLightsIrradiance(p: vec3f, n: vec3f) -> vec3f {
   // (which move every frame on the GPU): all in one walk, one call site.
   var acc = vec3f(0.0);
   var walk = _rzLampWalkStart(p);
-  loop {
-    let i = _rzLampWalkNext(&walk);
+  for (var step = 0u; step < RZ_LAMP_WALK_STEPS; step = step + 1u) {
+    walk = _rzLampWalkNext(walk);
+    let i = walk.i;
     if (i == RZ_LAMP_WALK_END) { break; }
     acc = acc + _rzLightOne(i, p, n);
   }

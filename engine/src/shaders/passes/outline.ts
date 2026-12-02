@@ -157,13 +157,29 @@ fn safe_normal2(v: vec2f) -> vec2f {
 
   var skinnedPos = vec4f(0.0, 0.0, 0.0, 0.0);
   var skinnedNrm = vec3f(0.0, 0.0, 0.0);
-  for (var i = 0u; i < 4u; i++) {
-    let j = joints0[i];
-    let w = normalizedWeights[i];
-    let m = skinMats[j];
+  {
+    let w = normalizedWeights[0];
+    let m = skinMats[joints0[0]];
     skinnedPos += (m * pos4) * w;
-    let r3 = mat3x3f(m[0].xyz, m[1].xyz, m[2].xyz);
-    skinnedNrm += (r3 * outlineNormal.xyz) * w;
+    skinnedNrm += (mat3x3f(m[0].xyz, m[1].xyz, m[2].xyz) * outlineNormal.xyz) * w;
+  }
+  {
+    let w = normalizedWeights[1];
+    let m = skinMats[joints0[1]];
+    skinnedPos += (m * pos4) * w;
+    skinnedNrm += (mat3x3f(m[0].xyz, m[1].xyz, m[2].xyz) * outlineNormal.xyz) * w;
+  }
+  {
+    let w = normalizedWeights[2];
+    let m = skinMats[joints0[2]];
+    skinnedPos += (m * pos4) * w;
+    skinnedNrm += (mat3x3f(m[0].xyz, m[1].xyz, m[2].xyz) * outlineNormal.xyz) * w;
+  }
+  {
+    let w = normalizedWeights[3];
+    let m = skinMats[joints0[3]];
+    skinnedPos += (m * pos4) * w;
+    skinnedNrm += (mat3x3f(m[0].xyz, m[1].xyz, m[2].xyz) * outlineNormal.xyz) * w;
   }
   let worldPos = skinnedPos.xyz;
   let worldNormal = normalize(skinnedNrm);

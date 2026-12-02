@@ -58,25 +58,29 @@ function pcfWgsl(map: string, uv: string, texel: string, z: string, acc: string,
   // is not using.
   const sharp = [
     `let st = ${texel} * 2.0;`,
-    `for (var y = -1; y <= 1; y++) {`,
-    `  for (var x = -1; x <= 1; x++) {`,
     // ...Level, not the implicit-derivative form: identical on a single-mip
-    // shadow map, and legal inside a branch.
-    `    ${acc} += textureSampleCompareLevel(${map}, shadowSampler, clamp(${uv} + vec2f(f32(x), f32(y)) * st, tileLo, tileHi), ${z});`,
-    `  }`,
-    `}`,
+    // shadow map, and legal inside a branch. One line a tap, no loop: Safari on
+    // Apple GPU family 9 guards every WGSL loop with a volatile counter.
+    ...[-1, 0, 1].flatMap((y) =>
+      [-1, 0, 1].map(
+        (x) => `${acc} += textureSampleCompareLevel(${map}, shadowSampler, clamp(${uv} + vec2f(${x}.0, ${y}.0) * st, tileLo, tileHi), ${z});`,
+      ),
+    ),
     `${acc} *= ${1 / 9};`,
   ]
   const wide = [
     `let radius = ${texel} * 2.0 * (1.0 + material.shadowSoftness * ${SOFT_MAX_SPREAD}.0);`,
-    `for (var s = 0; s < ${SOFT_TAPS}; s++) {`,
-    `  let fs = f32(s);`,
     // sqrt of the index spaces the ring radii evenly by AREA; the golden angle
-    // keeps successive taps from lining up into spokes.
-    `  let r = sqrt((fs + 0.5) * ${1 / SOFT_TAPS});`,
-    `  let a = fs * ${golden} + rot;`,
-    `  ${acc} += textureSampleCompareLevel(${map}, shadowSampler, clamp(${uv} + vec2f(cos(a), sin(a)) * (r * radius), tileLo, tileHi), ${z});`,
-    `}`,
+    // keeps successive taps from lining up into spokes. One block a tap.
+    ...Array.from({ length: SOFT_TAPS }, (_, s) => {
+      const r = Math.sqrt((s + 0.5) / SOFT_TAPS)
+      // Each tap's own angle is a constant, so its direction is that constant
+      // turned by the pixel's rotation: one cos and one sin a pixel (rotC,
+      // rotS) where there were sixteen of each.
+      const c = Math.cos(s * golden) * r
+      const d = Math.sin(s * golden) * r
+      return `${acc} += textureSampleCompareLevel(${map}, shadowSampler, clamp(${uv} + vec2f(${c} * rotC - ${d} * rotS, ${d} * rotC + ${c} * rotS) * radius, tileLo, tileHi), ${z});`
+    }),
     `${acc} *= ${1 / SOFT_TAPS};`,
   ]
   return (soft ? wide : sharp).map((l) => pad + l).join("\n")
@@ -152,7 +156,24 @@ struct VO { @builtin(position) position: vec4f, @location(0) worldPos: vec3f, @l
   var o: VO; o.worldPos = position; o.normal = normal;
   o.position = camera.projection * camera.view * vec4f(position, 1.0); return o;
 }
-${sceneFsOutWgsl()}@fragment fn fs(i: VO) -> FSOut {
+${sceneFsOutWgsl()}// The ground's lamps. One or two of them, none the document's, is most scenes
+// (an effect's own), and those are read straight-line: the same lamps the walk
+// would visit, without its loop. This is the largest draw in the frame, and
+// Safari on Apple GPU family 9 guards every WGSL loop with a volatile counter,
+// which made the walk the ground's dearest term. Kept to this module, so a
+// material still compiles its lamp once.
+fn _rzGroundLamps(p: vec3f, n: vec3f) -> vec3f {
+  let count = rzLightCount();
+  if (count == 0u) { return vec3f(0.0); }
+  if (count <= 2u && _rzLightDocCount() == 0u) {
+    var few = _rzLightOne(0u, p, n);
+    if (count > 1u) { few = few + _rzLightOne(1u, p, n); }
+    return few;
+  }
+  return rzLightsDiffuse(p, n);
+}
+
+@fragment fn fs(i: VO) -> FSOut {
   // Derivatives first, unconditionally: WGSL requires fwidth in uniform control
   // flow and everything below branches on world position.
   let gp = i.worldPos.xz / material.gridSpacing;
@@ -242,7 +263,9 @@ ${
   // noise rather than banding. Interleaved gradient noise: a function of the
   // pixel alone, so a still camera gives a still shadow.
   let ign = fract(52.9829189 * fract(dot(i.position.xy, vec2f(0.06711056, 0.00583715))));
-  let rot = ign * 6.28318530718;`
+  let rot = ign * 6.28318530718;
+  let rotC = cos(rot);
+  let rotS = sin(rot);`
       : ""
   }
   // The first cascade whose box holds the point, as the materials pick it.
@@ -251,10 +274,20 @@ ${
   // darkening the far floor with a band at the edge — so the outermost one
   // fades into lit near its border. Inner cascades hand over to the next.
   let n = ${SHADOW_CASCADES.length}u;
-  for (var ci = 0u; ci < n; ci++) {
-    let lc = lightVP.viewProj[ci] * vec4f(i.worldPos, 1.0);
-    let ndc = lc.xyz / max(lc.w, 1e-6);
-    if (!(all(abs(ndc.xy) < vec2f(${SHADOW_MARGIN})) && ndc.z > 0.0 && ndc.z < 1.0)) { continue; }
+  // Picked straight-line, then shaded once: Safari on Apple GPU family 9
+  // guards every WGSL loop with a volatile counter.
+  var pick = -1;
+  var pickNdc = vec3f(0.0);
+${SHADOW_CASCADES.map(
+  (_, c) => `  if (pick < 0) {
+    let lc = lightVP.viewProj[${c}] * vec4f(i.worldPos, 1.0);
+    let at = lc.xyz / max(lc.w, 1e-6);
+    if (all(abs(at.xy) < vec2f(${SHADOW_MARGIN})) && at.z > 0.0 && at.z < 1.0) { pick = ${c}; pickNdc = at; }
+  }`,
+).join("\n")}
+  if (pick >= 0) {
+    let ci = u32(pick);
+    let ndc = pickNdc;
     let frustum = select(1.0, (1.0 - smoothstep(0.88, 0.96, abs(ndc.x))) * (1.0 - smoothstep(0.88, 0.96, abs(ndc.y))), ci == n - 1u);
     let tile = vec2f(f32(ci % 2u), f32(ci / 2u)) * ${SHADOW_CASCADES[0].mapSize / SHADOW_ATLAS_SIZE};
     let tileLo = tile + vec2f(${0.5 / SHADOW_ATLAS_SIZE});
@@ -264,7 +297,6 @@ ${
     var acc = 0.0;
 ${pcfWgsl("shadowAtlas", "suv", `${1 / SHADOW_ATLAS_SIZE}`, "compareZ", "acc", "    ", soft)}
     vis = mix(1.0, acc, frustum);
-    break;
   }
   }
 
@@ -309,7 +341,7 @@ ${pcfWgsl("shadowAtlas", "suv", `${1 / SHADOW_ATLAS_SIZE}`, "compareZ", "acc", "
   // The positional layer reaches the floor too. A stage light that lit the
   // cast and not the ground under her would read as a sticker, which is the
   // same failure the shadow catcher exists to prevent.
-  let lamps = rzLightsDiffuse(i.worldPos, n);
+  let lamps = _rzGroundLamps(i.worldPos, n);
   let dark = (1.0 - vis) * material.shadowStrength;
   // The shadow darkens the SUN only. The dark term comes from the sun's shadow
   // map, so applying it to the lamps too would have a lamp on the far side of
@@ -399,7 +431,9 @@ ${pcfWgsl("shadowAtlas", "suv", `${1 / SHADOW_ATLAS_SIZE}`, "compareZ", "acc", "
   // mirror at every angle.
   let viewCos = clamp(dot(n, normalize(camera.viewPos - i.worldPos)), 0.0, 1.0);
   let f0 = clamp(material.mirrorReflectivity, 0.0, 1.0);
-  let fresnel = f0 + (1.0 - f0) * pow(1.0 - viewCos, 5.0);
+  let graze = 1.0 - viewCos;
+  let graze2 = graze * graze;
+  let fresnel = f0 + (1.0 - f0) * (graze2 * graze2 * graze);
   let surfA = edgeFade * material.opacity;
   let gridA = gridLine * material.gridLineOpacity * edgeFade;
   // The mirror covers only what it actually REFLECTS. The backdrop does not

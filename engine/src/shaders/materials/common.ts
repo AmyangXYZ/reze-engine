@@ -303,11 +303,32 @@ fn _rzCastShadow(wp: vec3f) -> f32 {
   let uv = vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
   let ts = 1.5 / f32(textureDimensions(castShadowMap).x);
   var lit = 0.0;
-  for (var y = -2; y <= 2; y++) {
-    for (var x = -2; x <= 2; x++) {
-      lit += textureSampleCompareLevel(castShadowMap, shadowSampler, uv + vec2f(f32(x), f32(y)) * ts, ndc.z - 0.001);
-    }
-  }
+  // 5x5 taps. Straight-line, no loop: Safari on Apple GPU family 9 guards every WGSL loop with a volatile counter.
+  lit += textureSampleCompareLevel(castShadowMap, shadowSampler, uv + vec2f(-2.0, -2.0) * ts, ndc.z - 0.001);
+  lit += textureSampleCompareLevel(castShadowMap, shadowSampler, uv + vec2f(-1.0, -2.0) * ts, ndc.z - 0.001);
+  lit += textureSampleCompareLevel(castShadowMap, shadowSampler, uv + vec2f(0.0, -2.0) * ts, ndc.z - 0.001);
+  lit += textureSampleCompareLevel(castShadowMap, shadowSampler, uv + vec2f(1.0, -2.0) * ts, ndc.z - 0.001);
+  lit += textureSampleCompareLevel(castShadowMap, shadowSampler, uv + vec2f(2.0, -2.0) * ts, ndc.z - 0.001);
+  lit += textureSampleCompareLevel(castShadowMap, shadowSampler, uv + vec2f(-2.0, -1.0) * ts, ndc.z - 0.001);
+  lit += textureSampleCompareLevel(castShadowMap, shadowSampler, uv + vec2f(-1.0, -1.0) * ts, ndc.z - 0.001);
+  lit += textureSampleCompareLevel(castShadowMap, shadowSampler, uv + vec2f(0.0, -1.0) * ts, ndc.z - 0.001);
+  lit += textureSampleCompareLevel(castShadowMap, shadowSampler, uv + vec2f(1.0, -1.0) * ts, ndc.z - 0.001);
+  lit += textureSampleCompareLevel(castShadowMap, shadowSampler, uv + vec2f(2.0, -1.0) * ts, ndc.z - 0.001);
+  lit += textureSampleCompareLevel(castShadowMap, shadowSampler, uv + vec2f(-2.0, 0.0) * ts, ndc.z - 0.001);
+  lit += textureSampleCompareLevel(castShadowMap, shadowSampler, uv + vec2f(-1.0, 0.0) * ts, ndc.z - 0.001);
+  lit += textureSampleCompareLevel(castShadowMap, shadowSampler, uv + vec2f(0.0, 0.0) * ts, ndc.z - 0.001);
+  lit += textureSampleCompareLevel(castShadowMap, shadowSampler, uv + vec2f(1.0, 0.0) * ts, ndc.z - 0.001);
+  lit += textureSampleCompareLevel(castShadowMap, shadowSampler, uv + vec2f(2.0, 0.0) * ts, ndc.z - 0.001);
+  lit += textureSampleCompareLevel(castShadowMap, shadowSampler, uv + vec2f(-2.0, 1.0) * ts, ndc.z - 0.001);
+  lit += textureSampleCompareLevel(castShadowMap, shadowSampler, uv + vec2f(-1.0, 1.0) * ts, ndc.z - 0.001);
+  lit += textureSampleCompareLevel(castShadowMap, shadowSampler, uv + vec2f(0.0, 1.0) * ts, ndc.z - 0.001);
+  lit += textureSampleCompareLevel(castShadowMap, shadowSampler, uv + vec2f(1.0, 1.0) * ts, ndc.z - 0.001);
+  lit += textureSampleCompareLevel(castShadowMap, shadowSampler, uv + vec2f(2.0, 1.0) * ts, ndc.z - 0.001);
+  lit += textureSampleCompareLevel(castShadowMap, shadowSampler, uv + vec2f(-2.0, 2.0) * ts, ndc.z - 0.001);
+  lit += textureSampleCompareLevel(castShadowMap, shadowSampler, uv + vec2f(-1.0, 2.0) * ts, ndc.z - 0.001);
+  lit += textureSampleCompareLevel(castShadowMap, shadowSampler, uv + vec2f(0.0, 2.0) * ts, ndc.z - 0.001);
+  lit += textureSampleCompareLevel(castShadowMap, shadowSampler, uv + vec2f(1.0, 2.0) * ts, ndc.z - 0.001);
+  lit += textureSampleCompareLevel(castShadowMap, shadowSampler, uv + vec2f(2.0, 2.0) * ts, ndc.z - 0.001);
   return 1.0 - lit / 25.0;
 }
 @group(1) @binding(0) var<storage, read> skinMats: array<mat4x4f>;
@@ -364,12 +385,14 @@ fn rzObjectAmbient(n: vec3f) -> vec3f {
  *  reaches every layer stands in for nobody. */
 fn rzMainLight() -> u32 {
   let mine = rzDrawLayers();
-  for (var k = 1u; k < 4u; k++) {
-    if (light.dirLayers[k] != 0xffffffffu && (light.dirLayers[k] & mine) != 0u) { return k; }
-  }
-  for (var k = 0u; k < 4u; k++) {
-    if ((light.dirLayers[k] & mine) != 0u) { return k; }
-  }
+  // Straight-line, no loop: Safari on Apple GPU family 9 guards every WGSL loop with a volatile counter.
+  if (light.dirLayers[1] != 0xffffffffu && (light.dirLayers[1] & mine) != 0u) { return 1u; }
+  if (light.dirLayers[2] != 0xffffffffu && (light.dirLayers[2] & mine) != 0u) { return 2u; }
+  if (light.dirLayers[3] != 0xffffffffu && (light.dirLayers[3] & mine) != 0u) { return 3u; }
+  if ((light.dirLayers[0] & mine) != 0u) { return 0u; }
+  if ((light.dirLayers[1] & mine) != 0u) { return 1u; }
+  if ((light.dirLayers[2] & mine) != 0u) { return 2u; }
+  if ((light.dirLayers[3] & mine) != 0u) { return 3u; }
   return 0u;
 }
 @group(2) @binding(0) var diffuseTexture: texture_2d<f32>;
@@ -471,11 +494,15 @@ fn rzRoofedCastShadow(wp: vec3f) -> f32 {
   // The nearest of her over the filter's footprint: a penumbra texel's own
   // depth may be the cleared 1.
   var occ = 1.0;
-  for (var y = -2; y <= 2; y += 2) {
-    for (var x = -2; x <= 2; x += 2) {
-      occ = min(occ, textureLoad(castShadowMap, clamp(px + vec2i(x, y), vec2i(0), size - 1), 0));
-    }
-  }
+  occ = min(occ, textureLoad(castShadowMap, clamp(px + vec2i(-2, -2), vec2i(0), size - 1), 0));
+  occ = min(occ, textureLoad(castShadowMap, clamp(px + vec2i(0, -2), vec2i(0), size - 1), 0));
+  occ = min(occ, textureLoad(castShadowMap, clamp(px + vec2i(2, -2), vec2i(0), size - 1), 0));
+  occ = min(occ, textureLoad(castShadowMap, clamp(px + vec2i(-2, 0), vec2i(0), size - 1), 0));
+  occ = min(occ, textureLoad(castShadowMap, clamp(px + vec2i(0, 0), vec2i(0), size - 1), 0));
+  occ = min(occ, textureLoad(castShadowMap, clamp(px + vec2i(2, 0), vec2i(0), size - 1), 0));
+  occ = min(occ, textureLoad(castShadowMap, clamp(px + vec2i(-2, 2), vec2i(0), size - 1), 0));
+  occ = min(occ, textureLoad(castShadowMap, clamp(px + vec2i(0, 2), vec2i(0), size - 1), 0));
+  occ = min(occ, textureLoad(castShadowMap, clamp(px + vec2i(2, 2), vec2i(0), size - 1), 0));
   if (occ >= ndc.z) { return 0.0; }
   // Orthographic: depth grows away from the light at |g| per unit.
   let g = vec3f(light.castVP[0].z, light.castVP[1].z, light.castVP[2].z);
@@ -514,9 +541,28 @@ const COMMON_VS_WGSL = /* wgsl */ `
   if (objectLight.jelly[0].w > 0.0) { pos4 = vec4f(rzJellyVertex(position, joints0, nw), 1.0); }
   var skinnedPos = vec4f(0.0);
   var skinnedNrm = vec3f(0.0);
-  for (var i = 0u; i < 4u; i++) {
-    let m = skinMats[joints0[i]];
-    let w = nw[i];
+  // The four bones. Straight-line, no loop: Safari on Apple GPU family 9 guards every WGSL loop with a volatile counter.
+  {
+    let m = skinMats[joints0[0]];
+    let w = nw[0];
+    skinnedPos += (m * pos4) * w;
+    skinnedNrm += (mat3x3f(m[0].xyz, m[1].xyz, m[2].xyz) * normal) * w;
+  }
+  {
+    let m = skinMats[joints0[1]];
+    let w = nw[1];
+    skinnedPos += (m * pos4) * w;
+    skinnedNrm += (mat3x3f(m[0].xyz, m[1].xyz, m[2].xyz) * normal) * w;
+  }
+  {
+    let m = skinMats[joints0[2]];
+    let w = nw[2];
+    skinnedPos += (m * pos4) * w;
+    skinnedNrm += (mat3x3f(m[0].xyz, m[1].xyz, m[2].xyz) * normal) * w;
+  }
+  {
+    let m = skinMats[joints0[3]];
+    let w = nw[3];
     skinnedPos += (m * pos4) * w;
     skinnedNrm += (mat3x3f(m[0].xyz, m[1].xyz, m[2].xyz) * normal) * w;
   }

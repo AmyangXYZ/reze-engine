@@ -37,9 +37,9 @@ test("a cell's lamp bits are two vec4u, and the shader walks all eight words", (
   // in silence.
   assert.equal(LIGHT_MASK_WORDS, 8)
   assert.equal(MAX_LIGHTS, LIGHT_MASK_WORDS * 32)
-  assert.match(wgsl, /walk\.words = array<u32, 8>\(m\.lo\.x, m\.lo\.y, m\.lo\.z, m\.lo\.w, m\.hi\.x, m\.hi\.y, m\.hi\.z, m\.hi\.w\);/)
-  assert.match(wgsl, /let i = \(\*walk\)\.w \* 32u \+ firstTrailingBit\(\(\*walk\)\.bits\);/)
-  assert.match(wgsl, /if \(\(\*walk\)\.w < 7u\) \{/)
+  assert.match(wgsl, /walk\.lo = m\.lo;\s+walk\.hi = m\.hi;/)
+  assert.match(wgsl, /walk\.i = walk\.w \* 32u \+ firstTrailingBit\(walk\.bits\);/)
+  assert.match(wgsl, /if \(walk\.bits == 0u && walk\.w < 7u\) \{ walk\.w = 7u; walk\.bits = walk\.hi\.w; \}/)
 })
 
 test("each walk calls its lamp from one place, so D3D compiles it once", () => {
@@ -79,9 +79,9 @@ test("the loop is bounded by the count, so zero lights runs nothing", () => {
   // words to read), and the effects' walk starts where the document's end and
   // stops at the count: with none, neither runs.
   assert.match(start, /walk\.next = docs;/)
-  assert.match(start, /walk\.w = 8u;/)
+  assert.match(start, /walk\.w = 7u;/)
   assert.match(start, /if \(docs > 0u\) \{/)
-  assert.match(wgsl, /if \(\(\*walk\)\.next < \(\*walk\)\.count\) \{/)
+  assert.match(wgsl, /\} else if \(walk\.next < walk\.count\) \{/)
   // Starts at zero and only ever accumulates inside the loop, so with no
   // lights it returns exactly vec3f(0.0) — and adding that to a colour is an
   // exact float operation, which is what makes "bit-identical" true rather
@@ -97,7 +97,10 @@ test("both surfaces that shade get the same accessors", () => {
   // lighting the cast and not the floor under her is the failure here.
   assert.match(COMMON_MATERIAL_PRELUDE_WGSL, /fn rzLightsDiffuse\(/)
   assert.match(groundShaderWgsl(), /fn rzLightsDiffuse\(/)
-  assert.match(groundShaderWgsl(), /let lamps = rzLightsDiffuse\(i\.worldPos, n\);/)
+  assert.match(groundShaderWgsl(), /let lamps = _rzGroundLamps\(i\.worldPos, n\);/)
+  // one or two effect lamps straight-line, anything else the shared walk
+  assert.match(groundShaderWgsl(), /if \(count <= 2u && _rzLightDocCount\(\) == 0u\) \{/)
+  assert.match(groundShaderWgsl(), /return rzLightsDiffuse\(p, n\);/)
   // Same binding in both, or one of them reads the wrong buffer.
   for (const src of [COMMON_MATERIAL_PRELUDE_WGSL, groundShaderWgsl()]) {
     assert.match(src, /@group\(0\) @binding\(6\) var<storage, read> _rzLights: array<vec4u>;/)
