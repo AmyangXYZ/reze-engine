@@ -667,17 +667,7 @@ const COMPOSITE_BODY = /* wgsl */ `
     }
   }
   let sceneAlpha = scenePm.a;
-  // OVER AN OPAQUE BACKGROUND, LIGHT FIRST. What the scene holds where it
-  // covers little — an additive star, a spark, bloom off an edge — is light,
-  // and light over a pixel the scene does not cover is light over the
-  // background: formed whole, at its own strength, and added. Divided by its
-  // coverage it was formed many times too bright (white, whatever its colour)
-  // and its bloom scaled away with that coverage, so it bloomed and kept its
-  // colour only over a model or the ground. A transparent background keeps the
-  // coverage path: light with no coverage under it has nothing to carry it.
-  let lightFirst = viewU[2].w > 0.5;
-  let sceneW = select(sceneAlpha, 1.0, lightFirst);
-  let sceneStraight = select(scenePm.rgb / max(sceneAlpha, 1e-6), scenePm.rgb + bloom * (1.0 - sceneAlpha), lightFirst);
+  let sceneStraight = scenePm.rgb / max(sceneAlpha, 1e-6);
 
   let exposed = sceneStraight * exp2(viewU[0].x);
   var disp = max(viewTransform(exposed), vec3f(0.0));
@@ -755,7 +745,7 @@ const COMPOSITE_BODY = /* wgsl */ `
   }
   // The frame, premultiplied: scene over background. A var, not the return
   // expression, because the foreground mount composites onto it.
-  var outRgb = disp * sceneW + bgPm * (1.0 - sceneAlpha);
+  var outRgb = disp * sceneAlpha + bgPm * (1.0 - sceneAlpha);
   var outA = sceneAlpha + bgA * (1.0 - sceneAlpha);
   // OVER A SKY OF LIGHT, LIGHT FIRST. Mode 3's sky is radiance, so where the
   // scene only partly covers it — an antialiased edge, an ember smaller than a
@@ -768,11 +758,11 @@ const COMPOSITE_BODY = /* wgsl */ `
   // frame, so the background effects drawn over the sky and the scene's grade
   // stay as they were; with neither it is the summed light exactly.
   if (skyIsLight && sceneAlpha < 0.99999) {
-    var summed = max(viewTransform(exposed * sceneW + skyLin * (1.0 - sceneAlpha)), vec3f(0.0));
+    var summed = max(viewTransform(exposed * sceneAlpha + skyLin * (1.0 - sceneAlpha)), vec3f(0.0));
     if (APPLY_GAMMA) {
       summed = pow(summed, vec3f(viewU[0].y));
     }
-    outRgb += summed - (formed * sceneW + skyFormed * (1.0 - sceneAlpha));
+    outRgb += summed - (formed * sceneAlpha + skyFormed * (1.0 - sceneAlpha));
   }
   // Ribbons are NOT read here any more: they draw inside the scene pass, so
   // they are already in disp — tone mapped, and bloomed, which they never
