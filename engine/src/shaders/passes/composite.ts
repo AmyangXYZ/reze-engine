@@ -600,12 +600,18 @@ const COMPOSITE_BODY = /* wgsl */ `
 @fragment fn fs(@builtin(position) fragCoord: vec4f) -> @location(0) vec4f {
   let coord = vec2<i32>(fragCoord.xy);
   var hdr = textureLoad(hdrTex, coord, 0);
-  var alpha = textureLoad(maskTex, coord, 0).g;
+  let aux = textureLoad(maskTex, coord, 0);
+  var alpha = aux.g;
+  // How much of this pixel is LIGHT: .g is the coverage of everything drawn,
+  // .a of matter alone, since additive particles leave .a as it was
+  // (scene-contract's AUX_KEEPS_A). Clamped: the mirror writes .a whole.
+  var lightShare = clamp((aux.g - aux.a) / max(aux.g, 1e-6), 0.0, 1.0);
   // A renderer's pixel filter, while one is set (viewU[15].y < 1).
   if (viewU[15].y < 0.99999) {
     let f = _rzPixelFiltered(coord);
     hdr = vec4f(f.rgb, hdr.a);
     alpha = f.a;
+    lightShare = 0.0;
   }
   let a = max(alpha, 1e-6);
   let straight = hdr.rgb / a;
@@ -667,7 +673,23 @@ const COMPOSITE_BODY = /* wgsl */ `
     }
   }
   let sceneAlpha = scenePm.a;
-  let sceneStraight = scenePm.rgb / max(sceneAlpha, 1e-6);
+  // LIGHT OVER AN OPAQUE BACKGROUND. The share of the pixel that is light (an
+  // additive particle where nothing else covers it) is formed whole, at its own
+  // strength, with its bloom, and laid over the background into the headroom
+  // the background leaves (screened, below). Divided by its coverage like
+  // matter, a faint glow was formed many times too bright, white whatever its
+  // colour, and its bloom scaled away, so a star glowed and kept its colour
+  // only over a model or the ground. Matter is untouched: where nothing is
+  // light, sceneW is the coverage and every line below is what it was.
+  //   sceneW: the weight the formed scene is laid at, coverage up to 1;
+  //   matter: what the scene covers of the background, the light taken out.
+  // A transparent background keeps the coverage path: light with no coverage
+  // under it has nothing to carry it to the page.
+  let bgMode = viewU[2].w;
+  let lit = select(0.0, lightShare, bgMode > 0.5);
+  let sceneW = mix(sceneAlpha, 1.0, lit);
+  let matter = sceneAlpha * (1.0 - lit);
+  let sceneStraight = (scenePm.rgb + bloom * (sceneW - sceneAlpha)) / max(sceneW, 1e-6);
 
   let exposed = sceneStraight * exp2(viewU[0].x);
   var disp = max(viewTransform(exposed), vec3f(0.0));
@@ -745,7 +767,11 @@ const COMPOSITE_BODY = /* wgsl */ `
   }
   // The frame, premultiplied: scene over background. A var, not the return
   // expression, because the foreground mount composites onto it.
-  var outRgb = disp * sceneAlpha + bgPm * (1.0 - sceneAlpha);
+  // Screened over a colour or a picture: light fills the headroom the
+  // background leaves, as light formed with the background's own would; over
+  // black it is the sum. A sky of light (mode 3) is summed in light below.
+  let screen = select(vec3f(1.0), clamp(vec3f(1.0) - disp, vec3f(0.0), vec3f(1.0)), bgMode < 2.5);
+  var outRgb = disp * sceneW + bgPm * (1.0 - matter) * mix(vec3f(1.0), screen, lit);
   var outA = sceneAlpha + bgA * (1.0 - sceneAlpha);
   // OVER A SKY OF LIGHT, LIGHT FIRST. Mode 3's sky is radiance, so where the
   // scene only partly covers it — an antialiased edge, an ember smaller than a
@@ -757,12 +783,12 @@ const COMPOSITE_BODY = /* wgsl */ `
   // coverage to a grey dot. The difference is added on top of the layered
   // frame, so the background effects drawn over the sky and the scene's grade
   // stay as they were; with neither it is the summed light exactly.
-  if (skyIsLight && sceneAlpha < 0.99999) {
-    var summed = max(viewTransform(exposed * sceneAlpha + skyLin * (1.0 - sceneAlpha)), vec3f(0.0));
+  if (skyIsLight && matter < 0.99999) {
+    var summed = max(viewTransform(exposed * sceneW + skyLin * (1.0 - matter)), vec3f(0.0));
     if (APPLY_GAMMA) {
       summed = pow(summed, vec3f(viewU[0].y));
     }
-    outRgb += summed - (formed * sceneAlpha + skyFormed * (1.0 - sceneAlpha));
+    outRgb += summed - (formed * sceneW + skyFormed * (1.0 - matter));
   }
   // Ribbons are NOT read here any more: they draw inside the scene pass, so
   // they are already in disp — tone mapped, and bloomed, which they never

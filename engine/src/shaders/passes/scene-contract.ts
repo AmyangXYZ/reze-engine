@@ -212,6 +212,21 @@ const ADD_PREMULTIPLIED: GPUBlendState = {
  */
 const WRITES_ID = new Set<SceneRenderClass>(["material", "ground"])
 
+/**
+ * The classes whose aux write leaves .a as it was.
+ *
+ * Every class writes .a with the same blend and the same value as .g, so .a is
+ * coverage too: the aux's .a was a copy of .g that nothing read. Additive
+ * particles are LIGHT, and their coverage still sums into .g (the bloom gate,
+ * the coverage divide and a transparent canvas's alpha all read it), but .a
+ * now keeps only what MATTER covers. Where .g runs past .a, the excess is the
+ * share of the pixel that is light (composite.ts).
+ *
+ * RED | GREEN | BLUE, as a number: GPUColorWrite is a browser global, and this
+ * module is imported where there is none.
+ */
+const AUX_KEEPS_A = new Set<SceneRenderClass>(["particle-additive"])
+
 /** The blends each class writes its two attachments with. */
 const BLENDS: Record<Exclude<SceneRenderClass, "depth-prepass">, [GPUBlendState, GPUBlendState]> = {
   material: [ALPHA_OVER, ALPHA_OVER],
@@ -239,6 +254,9 @@ const BLENDS: Record<Exclude<SceneRenderClass, "depth-prepass">, [GPUBlendState,
   // weight it a second time — a splash at alpha 0.1 arrived at a hundredth of
   // its colour instead of a tenth. The aux mask is written straight, as ever.
   particle: [PREMULTIPLIED_OVER, ALPHA_OVER],
+  // The aux's .a is left alone (AUX_KEEPS_A): .g sums this light's coverage
+  // and .a stays the coverage of matter, so the composite reads their
+  // difference as how much of the pixel is light.
   "particle-additive": [ADD_KEEP_ALPHA, ADD_BOTH],
   trail: [ADD_PREMULTIPLIED, ALPHA_OVER],
   "trail-over": [ALPHA_OVER, ALPHA_OVER],
@@ -268,7 +286,11 @@ export function sceneTargets(cls: SceneRenderClass, formats: SceneFormats): GPUC
           const [color, aux] = BLENDS[cls]
           return [
             { format: formats.hdr, blend: { color: { ...color.color }, alpha: { ...color.alpha } } },
-            { format: formats.aux, blend: { color: { ...aux.color }, alpha: { ...aux.alpha } } },
+            {
+              format: formats.aux,
+              blend: { color: { ...aux.color }, alpha: { ...aux.alpha } },
+              ...(AUX_KEEPS_A.has(cls) ? { writeMask: 0x7 } : {}),
+            },
           ]
         })()
   if (mrtIds) targets.push({ format: SCENE_ID_FORMAT, writeMask: WRITES_ID.has(cls) ? 0xf : 0 })
