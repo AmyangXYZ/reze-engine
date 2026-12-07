@@ -21367,6 +21367,16 @@ export class Engine {
     // place in the file as it was on screen. Wall time would drift between the
     // two. The buffer was already allocated at 40 floats; this is one of them.
     this.cameraMatrixData[36] = this.sceneClock
+    // THE FOOTPRINT IN THE CANVAS'S PIXELS. A graph sizes a pattern by its
+    // footprint (world per pixel): beads a few pixels apart, a fade where they
+    // would alias. An export renders at its own size, often far taller than the
+    // canvas (a 9:16 4K is 3840 rows), and the same pixels there are a third
+    // the size in the frame: the pattern shrinks to dust a player then scales
+    // away. So while the size is pinned the footprint is scaled by the export's
+    // height over the canvas's (the lens keeps its vertical angle), and the
+    // file shows the pattern as the canvas did, at its own resolution.
+    const shown = this.canvas.clientHeight * (window.devicePixelRatio || 1)
+    this.cameraMatrixData[37] = this.fixedRenderSize && shown > 0 ? this.fixedRenderSize.height / shown : 1
     this.device.queue.writeBuffer(this.cameraUniformBuffer, 0, this.cameraMatrixData)
 
     // 360 backdrop: the composite reconstructs each pixel's view ray from the

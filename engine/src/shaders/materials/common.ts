@@ -152,9 +152,13 @@ struct CameraUniforms {
    *  in the file where it stood on screen. (No backticks in here: this WGSL
    *  lives in a template literal and one would end it.) */
   time: f32,
+  /** What the graph footprint is scaled by: 1 on screen; while an export pins
+   *  the render size, its height over the canvas's, so a pattern sized in pixels
+   *  takes the same share of the frame in the file as it did on screen. */
+  footprintScale: f32,
   // NOTHING AFTER THIS. A trailing vec3f aligns to 16 and pushes the struct to
   // 176 bytes against a 160-byte buffer, which fails validation on every
-  // pipeline at once; ending on the f32 rounds the struct to exactly 160.
+  // pipeline at once; ending on the two f32s rounds the struct to exactly 160.
 };
 
 struct Light {

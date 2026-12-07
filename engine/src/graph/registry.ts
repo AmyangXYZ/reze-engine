@@ -317,7 +317,8 @@ export const NODE_REGISTRY: Record<string, NodeSpec> = {
       rest_pos: "input.restPos",
       uv: "vec3f(input.uv, 0.0)",
       reflection: "reflect(-v, n)",
-      footprint: "max(length(dpdx(input.worldPos)), length(dpdy(input.worldPos)))",
+      // in the pixels the canvas shows, also while an export renders larger
+      footprint: "(max(length(dpdx(input.worldPos)), length(dpdy(input.worldPos))) * camera.footprintScale)",
     },
   },
   // The scene's key light. Blender NPR presets rarely use a diffuse closure —
