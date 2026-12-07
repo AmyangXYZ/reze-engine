@@ -73,6 +73,7 @@ export {
 // Who a model hangs from over time, and the lookup behind it — exported so a
 // timeline draws its holds from the same rule the engine switches by.
 export { parentKeyIndex, type ModelParentKey } from "./parent-keys"
+export { type LightAttach } from "./light-attach"
 export {
   compileGraph,
   validateGraph,

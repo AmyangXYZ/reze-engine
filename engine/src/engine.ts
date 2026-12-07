@@ -83,6 +83,7 @@ import {
   hasLightEmit,
 } from "./shaders/lights"
 import { buildLightGrid } from "./light-grid"
+import { boneToWorld, placeLight, type LightAttach } from "./light-attach"
 import { groundShaderWgsl, GROUND_NOISE_BAKE_WGSL, GROUND_NOISE_SIZE, GROUND_OBJECT_ID } from "./shaders/passes/ground"
 import {
   outlineShaderWgsl,
@@ -2187,6 +2188,15 @@ export type SceneLight = {
    * way. Omitted or zero: a point (or spot).
    */
   tube?: XYZ
+  /**
+   * The bone the lamp rides: it travels and turns with it every frame. While
+   * set, `position`, `aim` and `tube` are in that bone's space, under the
+   * model's placement (position, rotation, scale), and the engine resolves
+   * them from each frame's pose — the preview's and renderFrame's alike. A
+   * model or bone that is not there leaves the lamp at its stored values.
+   * lightInWorld and lightOnBone convert between the two spaces.
+   */
+  attach?: LightAttach
 }
 
 /**
@@ -12921,6 +12931,55 @@ export class Engine {
     lights: SceneLight[] | null,
   ): void {
     this.sceneLights = lights
+    this.lightsAttached = !!lights?.some((l) => l.attach)
+    this.writeLights(this.lightsAttached ? lights!.map((l) => this.lightInWorld(l)) : lights)
+  }
+
+  /** Whether any of setLights' lamps rides a bone: the frame then rewrites
+   *  them from its own pose, after the models are posed. */
+  private lightsAttached = false
+  /** Scratch for lightMatrix: bone space to world. */
+  private readonly lightAttachMatrix = new Float32Array(16)
+  private readonly lightAttachInverse = new Float32Array(16)
+
+  /** Bone space to world for `attach` at the current pose — the model's
+   *  placement over the bone's posed matrix — or null when the model or the
+   *  bone is not there. */
+  private lightMatrix(attach: LightAttach): Float32Array | null {
+    const inst = this.modelInstances.get(attach.model)
+    const bone = inst?.model.getBoneWorldMatrix(attach.bone)
+    if (!inst || !bone) return null
+    return boneToWorld(inst.model.getRootMatrix(), bone, this.lightAttachMatrix)
+  }
+
+  /**
+   * Where a lamp is in the world at the current pose: an attached lamp's
+   * position, aim and tube carried out of its bone's space, returned without
+   * `attach`. An unattached lamp, or one whose model or bone is not there,
+   * comes back as given.
+   */
+  lightInWorld(light: SceneLight): SceneLight {
+    const m = light.attach ? this.lightMatrix(light.attach) : null
+    if (!m) return light
+    const { attach: _, ...free } = placeLight(light, m)
+    return free
+  }
+
+  /**
+   * A lamp placed in the world, put on `attach`'s bone at the current pose:
+   * its position, aim and tube in that bone's space, with `attach` set, so it
+   * stays exactly where it is now and moves with the bone from here on. Null
+   * when the model or the bone is not there.
+   */
+  lightOnBone(light: SceneLight, attach: LightAttach): SceneLight | null {
+    const m = this.lightMatrix(attach)
+    if (!m || !Mat4.inverseInto(m, this.lightAttachInverse)) return null
+    return { ...placeLight(light, this.lightAttachInverse), attach: { model: attach.model, bone: attach.bone } }
+  }
+
+  /** The lamps' records, grid and directional slots, from lamps already in
+   *  world space. setLights' writer, and the frame's while a lamp rides a bone. */
+  private writeLights(lights: SceneLight[] | null): void {
     // The directional ones go to the light uniform's slots beside the sun's —
     // three of them, in order; the rest are records the grid indexes.
     const directional = (lights ?? []).filter((l) => l.kind === "directional")
@@ -19058,6 +19117,9 @@ export class Engine {
         else this.camera.mountPose = cm.mount.step(deltaTime)
       }
     }
+    // Lamps on bones, from this frame's pose — after the pose and physics,
+    // the same point the camera follow reads its bone.
+    if (this.lightsAttached && this.sceneLights) this.writeLights(this.sceneLights.map((l) => this.lightInWorld(l)))
 
     // Who holds the shot this frame. An external pose is a statement about
     // where the camera IS, so it is reapplied rather than sampled — and it
