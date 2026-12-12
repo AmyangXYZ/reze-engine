@@ -63,7 +63,7 @@ import {
 } from "./shaders/passes/mirror"
 import { packHalf, type HdrImage } from "./hdr"
 import { evalIrradianceSH, projectIrradianceSH, gradientIrradianceSH } from "./ibl"
-import { LYRIC_ATLAS_MAX_H, LYRIC_ATLAS_MAX_W, LYRICS_FLOATS, lyricsApi, packLyrics, type LyricLine, type LyricRect } from "./shaders/lyrics-api"
+import { LYRIC_ATLAS_MAX_H, LYRIC_ATLAS_MAX_W, LYRICS_FLOATS, lyricsApi, packLyrics, type LyricAtlasInput, type LyricLine, type LyricRect } from "./shaders/lyrics-api"
 import { effectTextFont, effectTextWgsl, rasterEffectText, EFFECT_TEXT_PX, type EffectTextFont } from "./shaders/text-api"
 import {
   sceneTargets as sceneTargetsFor,
@@ -11623,13 +11623,15 @@ export class Engine {
    * timing of the words on the scene clock, and optionally the words
    * themselves: `atlas.source` is a canvas/bitmap of rasterised lines (the
    * host draws them — Canvas2D handles every script the platform does) with
-   * `atlas.rects` saying where each line sits, in 0..1 [u0, vTop, u1, vBottom].
+   * `atlas.rects` saying where each line sits, in 0..1 [u0, vTop, u1, vBottom],
+   * and optionally `atlas.columns`: each line typeset vertically in the row
+   * under its rect (see lyrics-api's LAYOUT), for rzLyricColumn.
    * Null clears. A plain buffer write plus at most a texture copy: buffer and
    * atlas are both fixed-size, so nothing re-binds whenever lyrics arrive.
    */
   setLyrics(
     lines: LyricLine[] | null,
-    atlas?: { source: GPUCopyExternalImageSource; width: number; height: number; rects: LyricRect[] },
+    atlas?: LyricAtlasInput,
   ): void {
     // NOT YET, OR NEVER AGAIN. `device` is definite-assignment: it is undefined
     // until init() resolves and after dispose(), and TypeScript cannot see
@@ -11644,7 +11646,7 @@ export class Engine {
     // that owns the asset, and that effect re-runs on the very reload that
     // caused this.
     if (!this.device) return
-    this.device.queue.writeBuffer(this.lyricsBuffer, 0, packLyrics(lines ?? [], atlas?.rects))
+    this.device.queue.writeBuffer(this.lyricsBuffer, 0, packLyrics(lines ?? [], atlas?.rects, atlas?.columns, atlas?.columnScale))
     if (!atlas) return
     const w = Math.min(atlas.width, LYRIC_ATLAS_MAX_W)
     const h = Math.min(atlas.height, LYRIC_ATLAS_MAX_H)

@@ -121,6 +121,9 @@ const EXCEPTIONS = {
   rzLyricAspect: "same",
   rzLyricPixels: "same",
   rzLyricWidest: "same",
+  rzLyricColumn: "same",
+  rzLyricColumnPixels: "same",
+  rzLyricColumnAspect: "same",
 }
 
 test("every author-facing name is in every module, or listed as an exception", () => {

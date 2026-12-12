@@ -53,7 +53,7 @@ export { parseMidi } from "./midi-loader"
 // 360 picture you SEE, and an HDRI is what LIGHTS the scene.
 export { parseHDR, type HdrImage } from "./hdr"
 // Lyrics timing (.lrc) — the host parses the file and hands the lines to setLyrics.
-export { LYRIC_ATLAS_MAX_H, LYRIC_ATLAS_MAX_W, parseLRC, type LyricLine, type LyricRect } from "./shaders/lyrics-api"
+export { LYRIC_ATLAS_MAX_H, LYRIC_ATLAS_MAX_W, parseLRC, type LyricAtlasInput, type LyricLine, type LyricRect } from "./shaders/lyrics-api"
 // A material parameter over time. The sampler is exported too: a host that
 // wants to draw a track, or scrub one, should read the same curve the engine
 // plays rather than reimplementing it a second time.

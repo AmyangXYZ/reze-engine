@@ -10,10 +10,20 @@
 //
 // LAYOUT. A 4-float header, then LYRIC_LINES_MAX records of 8 floats:
 //
-//   header [0] line count   [1] the widest line's rect ratio   [2..3] padding,
-//     which keeps the records vec4-aligned
-//   record [0] start s   [1] end s   [2] character count   [3] reserved
+//   header [0] line count   [1] the widest line's rect ratio
+//          [2] the column rows' height, in rect heights (0: no columns)
+//          [3] padding, which keeps the records vec4-aligned
+//   record [0] start s   [1] end s   [2] character count
+//          [3] where the line's COLUMN ends, as atlas u (0: none)
 //          [4..7] atlas rect: u0, vTop, u1, vBottom
+//
+// THE COLUMN is the same line typeset for vertical writing (縦書き), which a
+// host may draw in the row directly BELOW the line's rect: header [2] rect
+// heights tall (a column is drawn larger than a caption, so it is stored
+// larger), from u0 to [3], turned a quarter anticlockwise so the column's top is the
+// row's left and its right edge the row's top. It is its own typesetting, not
+// the line turned: kana and ideographs stand upright, Latin runs lie on their
+// side, 、。 sit in the upper right of their cell. rzLyricColumn turns it back.
 //
 // FIXED SIZE, unlike the score: a song carries tens of lines, not thousands
 // of notes, so capping at 256 costs 8 KB and buys the property that setLyrics
@@ -52,6 +62,19 @@ export type LyricLine = {
 
 /** Where a rasterised line sits in the atlas: u0, vTop, u1, vBottom, in 0..1. */
 export type LyricRect = [number, number, number, number]
+
+/** The atlas a host hands setLyrics. `columns[i]`, when given, is the u where
+ *  line i's column ends in the row under its rect (see LAYOUT); 0 or missing
+ *  means the line has no column. `columnScale` is that row's height in rect
+ *  heights, 1 when left out. */
+export type LyricAtlasInput = {
+  source: GPUCopyExternalImageSource
+  width: number
+  height: number
+  rects: LyricRect[]
+  columns?: number[]
+  columnScale?: number
+}
 
 /**
  * Parse an .lrc file: `[mm:ss.xx]` tags (several per line share the text),
@@ -104,7 +127,12 @@ export function parseLRC(source: string): LyricLine[] {
 }
 
 /** Fill the shared buffer's floats from parsed lines, clamped to the cap. */
-export function packLyrics(lines: LyricLine[], rects?: LyricRect[]): Float32Array<ArrayBuffer> {
+export function packLyrics(
+  lines: LyricLine[],
+  rects?: LyricRect[],
+  columns?: number[],
+  columnScale = 1,
+): Float32Array<ArrayBuffer> {
   const out = new Float32Array(new ArrayBuffer(LYRICS_FLOATS * 4))
   const n = Math.min(lines.length, LYRIC_LINES_MAX)
   out[0] = n
@@ -122,6 +150,9 @@ export function packLyrics(lines: LyricLine[], rects?: LyricRect[]): Float32Arra
     out[b + 1] = lines[i].end
     out[b + 2] = lines[i].text.length
     const r = rects?.[i]
+    // A column needs the rect it hangs under, and must run rightward of it.
+    const c = columns?.[i] ?? 0
+    if (r && c > r[0]) out[b + 3] = c
     if (r) {
       out[b + 4] = r[0]
       out[b + 5] = r[1]
@@ -132,6 +163,7 @@ export function packLyrics(lines: LyricLine[], rects?: LyricRect[]): Float32Arra
     }
   }
   out[1] = widest
+  out[2] = columns ? Math.max(0, columnScale) : 0
   return out
 }
 
@@ -173,6 +205,12 @@ fn rzLyricHasText(i: i32) -> bool {
   return r.z > r.x;
 }
 
+/** Whether the host typeset line i for vertical writing — see rzLyricColumn. */
+fn rzLyricHasColumn(i: i32) -> bool {
+  if (i < 0 || i >= rzLyricCount()) { return false; }
+  return _rzLyrics[2] > 0.0 && _rzLyrics[${LYRIC_HEADER} + i * ${LYRIC_STRIDE} + 3] > rzLyricRect(i).x;
+}
+
 /** The line live at time t, or -1 between lines and outside the track. */
 fn rzLyricIndex(t: f32) -> i32 {
   let n = rzLyricCount();
@@ -206,6 +244,37 @@ fn rzLyricText(i: i32, uv: vec2f) -> f32 {
   if (r.z <= r.x || uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) { return 0.0; }
   let at = vec2f(mix(r.x, r.z, uv.x), mix(r.w, r.y, uv.y));
   return textureSampleLevel(_rzLyricTex, ${samplerName}, at, 0.0).r;
+}
+
+/**
+ * Glyph coverage of line i TYPESET VERTICALLY (縦書き), over the column's own
+ * box: uv.x 0..1 left to right across it, uv.y 0..1 bottom to top, so the
+ * first character is at the top. Zero where the host drew no column
+ * (rzLyricHasColumn) — kana and ideographs upright, Latin on its side.
+ */
+fn rzLyricColumn(i: i32, uv: vec2f) -> f32 {
+  if (!rzLyricHasColumn(i) || uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) { return 0.0; }
+  let r = rzLyricRect(i);
+  let e = _rzLyrics[${LYRIC_HEADER} + i * ${LYRIC_STRIDE} + 3];
+  // Stored a quarter turn anticlockwise in the row under the rect: the
+  // column's top at the row's left, its right edge along the row's top.
+  let at = vec2f(mix(r.x, e, 1.0 - uv.y), r.w + (r.w - r.y) * _rzLyrics[2] * (1.0 - uv.x));
+  return textureSampleLevel(_rzLyricTex, ${samplerName}, at, 0.0).r;
+}
+
+/** Line i's COLUMN box in atlas texels: x across the column, y along it. */
+fn rzLyricColumnPixels(i: i32) -> vec2f {
+  if (!rzLyricHasColumn(i)) { return vec2f(0.0); }
+  let r = rzLyricRect(i);
+  let e = _rzLyrics[${LYRIC_HEADER} + i * ${LYRIC_STRIDE} + 3];
+  return vec2f((r.w - r.y) * _rzLyrics[2], e - r.x) * vec2f(textureDimensions(_rzLyricTex)).yx;
+}
+
+/** Line i's column, width over height — tall and thin, well under 1. */
+fn rzLyricColumnAspect(i: i32) -> f32 {
+  let p = rzLyricColumnPixels(i);
+  if (p.y <= 0.0) { return 1.0; }
+  return p.x / p.y;
 }
 
 /** Line i's width over its height as rasterised — size a box with it so the
