@@ -108,6 +108,8 @@ const EXCEPTIONS = {
   // The finished scene. The particle and trail modules render INSIDE the scene
   // pass, so at the moment they run there is nothing resolved to sample.
   rzScene: "samples the resolved scene; only the field pass runs after it exists",
+  rzHistory: "the kept frame is a field texture, stepped after the scene resolves",
+  rzHistoryPrev: "same",
   bgScene: "alias of rzScene",
   rzSceneDepth: "reads the scene depth buffer, bound to the field group only",
   rzSceneFar: "derived from the depth uniform, bound to the field group only",
@@ -122,6 +124,7 @@ const EXCEPTIONS = {
   rzLyricPixels: "same",
   rzLyricWidest: "same",
   rzLyricColumn: "same",
+  rzLyricColumnGlow: "same",
   rzLyricColumnPixels: "same",
   rzLyricColumnAspect: "same",
 }

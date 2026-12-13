@@ -290,4 +290,7 @@ fn rzSceneDisplay(uv: vec2f) -> vec3f { return vec3f(0.0); }
 fn rzDisplay(c: vec3f) -> vec3f { return c; }
 fn rzSceneFrame(uv: vec2f) -> vec3f { return vec3f(0.0); }
 fn rzBackground() -> vec4f { return vec4f(0.0); }
+/** The kept frame (historyStep) belongs to the field module, for the same reason. */
+fn rzHistory(uv: vec2f) -> vec4f { return vec4f(0.0); }
+fn rzHistoryPrev(uv: vec2f) -> vec4f { return vec4f(0.0); }
 `

@@ -107,6 +107,10 @@ type CompositeEffectSource = {
   additiveLayer?: boolean
   /** Grid resolution when the effect declared `#grid`, else 0. */
   gridSize: number
+  /** Defines `fn historyStep` — a frame-sized picture the effect keeps from one
+   *  frame to the next. It rides the grid's binding (the field layout is at the
+   *  sampled-texture cap), so an effect has a grid or a history, not both. */
+  history?: boolean
   /** Whether the scene pass carries the id attachment, so the field module can
    *  bind it. False emits accessors that answer 0 rather than nothing at all. */
   ids?: boolean
@@ -935,6 +939,7 @@ export function buildFieldShader(effect: CompositeEffectSource): string {
     // An author writes the width they mean and never learns how it is built.
     castDistanceApi(0, 26, "_rzGridSamp", CAST_FIELD_DIV) +
     sceneTapApi(0, 27, 28, [29, 30, 31, 32]) +
+    historyApi(effect.history === true) +
     "\n// ── user effect (setEffect) ──\n" +
     effect.paramsDecl +
     "\n" +
@@ -951,7 +956,7 @@ export function buildFieldShader(effect: CompositeEffectSource): string {
  * whose lightEmit read its own epoch disagreed with its own background()
  * about what time it was. One buffer per effect, one answer.
  */
-@group(0) @binding(22) var<uniform> _rzFieldClock: vec4f;   // (time, weight, subject mask, _)
+@group(0) @binding(22) var<uniform> _rzFieldClock: vec4f;   // (time, weight, subject mask, step seconds)
 
 /** A filter's own straight-alpha output over the premultiplied layers it read
  *  (the layer blend state, restated) and the additive form of the same. */
@@ -994,9 +999,47 @@ struct FieldOut {
   ${carry}
   return out;
 }
-`
+${effect.history ? HISTORY_FS : ""}`
   )
 }
+
+/**
+ * `rzHistory(uv)`: the picture this effect kept, as its historyStep last wrote
+ * it. Frame-sized, premultiplied or not as the author chose — the engine only
+ * carries it. Zero for an effect with no historyStep.
+ *
+ * rzHistoryPrev is the same read: inside historyStep it is last frame's
+ * picture (the step writes a second texture, copied back before any mount
+ * draws), and everywhere else there is no previous one to tell apart.
+ */
+function historyApi(has: boolean): string {
+  return /* wgsl */ `
+fn rzHistory(uv: vec2f) -> vec4f {
+  ${has ? "return textureSampleLevel(_rzGridTex, _rzGridSamp, _rzTapUv(uv), 0.0);" : "return vec4f(0.0);"}
+}
+fn rzHistoryPrev(uv: vec2f) -> vec4f { return rzHistory(uv); }
+`
+}
+
+/** Does this source keep a history? By what it defines, like every mount. */
+export function historyEntryPoint(wgsl: string): boolean {
+  return /\bfn\s+historyStep\s*\(/.test(wgsl)
+}
+
+/**
+ * The history step: one full-resolution target, written once a frame AFTER the
+ * scene resolves and BEFORE any field mount draws — so the step can read the
+ * finished scene, the cast's silhouette and its own last picture, and the
+ * mounts read what it just wrote. `dt` is the effect's own step in seconds:
+ * the transport's while it is scheduled, the render's otherwise.
+ */
+const HISTORY_FS = /* wgsl */ `
+@fragment fn historyFs(@builtin(position) fragCoord: vec4f) -> @location(0) vec4f {
+  let fullSz = fieldU.zw;
+  let uv = vec2f(fragCoord.x / fullSz.x, 1.0 - fragCoord.y / fullSz.y);
+  return max(historyStep(uv, _rzFieldClock.x, _rzFieldClock.w), vec4f(0.0));
+}
+`
 
 /** Kept for compatibility with existing imports (the base, no-effect shader). */
 export const COMPOSITE_SHADER_WGSL = buildCompositeShader(null)

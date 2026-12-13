@@ -12,7 +12,7 @@
 //
 //   header [0] line count   [1] the widest line's rect ratio
 //          [2] the column rows' height, in rect heights (0: no columns)
-//          [3] padding, which keeps the records vec4-aligned
+//          [3] the glow rows' scale (0: no glow) — see THE GLOW
 //   record [0] start s   [1] end s   [2] character count
 //          [3] where the line's COLUMN ends, as atlas u (0: none)
 //          [4..7] atlas rect: u0, vTop, u1, vBottom
@@ -24,6 +24,15 @@
 // row's left and its right edge the row's top. It is its own typesetting, not
 // the line turned: kana and ideographs stand upright, Latin runs lie on their
 // side, 、。 sit in the upper right of their cell. rzLyricColumn turns it back.
+//
+// THE GLOW is the column again, BLURRED BY THE HOST, in a third row of the same
+// size under the column's. A glow is a blur, and a field shader cannot afford
+// one: a tap is a copy of the line, and a disc wide enough to read as light
+// needs hundreds before the copies stop showing as ghosts. Canvas2D has a real
+// Gaussian. The blurred column is drawn SMALLER than the sharp one — header
+// [3] times its size, about the box's centre — so the light has the rest of
+// the box to spread into; rzLyricColumnGlow undoes that, and so answers for
+// points outside the column's box as well as in it.
 //
 // FIXED SIZE, unlike the score: a song carries tens of lines, not thousands
 // of notes, so capping at 256 costs 8 KB and buys the property that setLyrics
@@ -66,7 +75,9 @@ export type LyricRect = [number, number, number, number]
 /** The atlas a host hands setLyrics. `columns[i]`, when given, is the u where
  *  line i's column ends in the row under its rect (see LAYOUT); 0 or missing
  *  means the line has no column. `columnScale` is that row's height in rect
- *  heights, 1 when left out. */
+ *  heights, 1 when left out. `glowScale`, when given, says a blurred copy of
+ *  each column sits in a further row under it, drawn at that scale about the
+ *  box's centre (see THE GLOW). */
 export type LyricAtlasInput = {
   source: GPUCopyExternalImageSource
   width: number
@@ -74,6 +85,7 @@ export type LyricAtlasInput = {
   rects: LyricRect[]
   columns?: number[]
   columnScale?: number
+  glowScale?: number
 }
 
 /**
@@ -132,6 +144,7 @@ export function packLyrics(
   rects?: LyricRect[],
   columns?: number[],
   columnScale = 1,
+  glowScale = 0,
 ): Float32Array<ArrayBuffer> {
   const out = new Float32Array(new ArrayBuffer(LYRICS_FLOATS * 4))
   const n = Math.min(lines.length, LYRIC_LINES_MAX)
@@ -164,6 +177,7 @@ export function packLyrics(
   }
   out[1] = widest
   out[2] = columns ? Math.max(0, columnScale) : 0
+  out[3] = columns ? Math.min(1, Math.max(0, glowScale)) : 0
   return out
 }
 
@@ -259,6 +273,24 @@ fn rzLyricColumn(i: i32, uv: vec2f) -> f32 {
   // Stored a quarter turn anticlockwise in the row under the rect: the
   // column's top at the row's left, its right edge along the row's top.
   let at = vec2f(mix(r.x, e, 1.0 - uv.y), r.w + (r.w - r.y) * _rzLyrics[2] * (1.0 - uv.x));
+  return textureSampleLevel(_rzLyricTex, ${samplerName}, at, 0.0).r;
+}
+
+/**
+ * Line i's column as SOFT LIGHT: the same glyphs, blurred by the host with a
+ * real Gaussian. uv is the column's own box, as rzLyricColumn takes it, and
+ * may run outside 0..1 — the light spreads past the box. Zero where the host
+ * drew none. Unlike the coverage it is faint by nature: scale it to taste.
+ */
+fn rzLyricColumnGlow(i: i32, uv: vec2f) -> f32 {
+  let s = _rzLyrics[3];
+  if (s <= 0.0 || !rzLyricHasColumn(i)) { return 0.0; }
+  let g = vec2f(0.5) + (uv - vec2f(0.5)) * s;
+  if (g.x < 0.0 || g.x > 1.0 || g.y < 0.0 || g.y > 1.0) { return 0.0; }
+  let r = rzLyricRect(i);
+  let e = _rzLyrics[${LYRIC_HEADER} + i * ${LYRIC_STRIDE} + 3];
+  let h = (r.w - r.y) * _rzLyrics[2];
+  let at = vec2f(mix(r.x, e, 1.0 - g.y), r.w + h + h * (1.0 - g.x));
   return textureSampleLevel(_rzLyricTex, ${samplerName}, at, 0.0).r;
 }
 

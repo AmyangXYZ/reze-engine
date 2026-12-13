@@ -162,6 +162,7 @@ import {
   GRID_CAST_DISTANCE_BINDING,
   gridEntryPoint,
 } from "./shaders/passes/grid"
+import { historyEntryPoint } from "./shaders/passes/composite"
 import {
   buildCastResolveShader,
   buildCastSeedShader,
@@ -2131,6 +2132,19 @@ interface EffectInstance {
   fieldLayer: number
   particles: EffectParticles | null
   grid: EffectGrid | null
+  /**
+   * `fn historyStep`: a frame-sized picture this effect keeps between frames.
+   * [0] is the one every mount reads; the step writes [1] and it is copied
+   * back, so no bind group has to know which is current. The textures are
+   * made with the field targets (ensureHistoryTargets) and follow their size.
+   */
+  history: {
+    pipeline: GPURenderPipeline
+    textures: [GPUTexture, GPUTexture] | null
+    views: [GPUTextureView, GPUTextureView] | null
+    /** Empty it before the next step: just made, resized, or the effect was off. */
+    fresh: boolean
+  } | null
   trails: EffectTrails | null
 }
 
@@ -2656,6 +2670,8 @@ export class Engine {
    *  drawing effect, and allocating a fresh array for each would be garbage
    *  every frame. */
   private fieldClockScratch = new Float32Array(4)
+  /** This frame's render delta, for the mounts stepped inside renderFieldPass. */
+  private frameDelta = 0
   /** Material parameters driven by the scene clock — see setStyleParamTrack. */
   /** Repeating dissolves, by model name — see setModelDissolveCycle. */
   private dissolveCycles = new Map<string, DissolveCycle>()
@@ -5419,6 +5435,7 @@ export class Engine {
     // The sky the materials reflect; a new world rebuilds these groups (see
     // setWorldEquirect and the retire step in the frame).
     const sky = this.worldEquirectView ?? this.fallbackEquirectView
+    this.ensureHistoryTargets()
     const build = (
       owner: EffectInstance,
       grid: GPUTextureView,
@@ -5472,7 +5489,9 @@ export class Engine {
     const page: [GPUTextureView, GPUTextureView] = [this.fieldPageBgView ?? none, this.fieldPageFgView ?? none]
     const half: [GPUTextureView, GPUTextureView] = [this.fieldBgViews[1] ?? none, this.fieldFgViews[1] ?? none]
     for (const e of this.effects) {
-      const grids = e.grid ? [e.grid.read[0], e.grid.read[1]] : [this.simFallbackView, this.simFallbackView]
+      // A kept frame rides the grid's binding; an effect has one or the other.
+      const kept = e.history?.views?.[0]
+      const grids = e.grid ? [e.grid.read[0], e.grid.read[1]] : kept ? [kept, kept] : [this.simFallbackView, this.simFallbackView]
       if (!e.filter) {
         e.fieldBindGroups = grids.map((g) => build(e, g, [none, none, none, none]))
         continue
@@ -6047,9 +6066,26 @@ export class Engine {
     // answers the frame with the other effects' layers in it, which is only
     // possible from a pass that runs after theirs — see renderFieldPass.
     const filter = (hasBackground || hasForeground) && /\brzSceneFrame\s*\(/.test(wgsl)
+    // A kept frame is read by a field mount and by nothing else, and it rides
+    // the grid's binding — so it needs the one and excludes the other.
+    const keepsHistory = historyEntryPoint(wgsl)
+    if (keepsHistory && (gridSize > 0 || !(hasBackground || hasForeground))) {
+      return {
+        ok: false,
+        diagnostics: [
+          gridSize > 0
+            ? "an effect has fn gridStep or fn historyStep, not both"
+            : "fn historyStep needs fn background or fn foreground to draw what it keeps",
+        ],
+        mounts,
+        params: d.params,
+        duration: d.duration,
+        readsCast: false,
+      }
+    }
     const fieldEffect =
       hasBackground || hasForeground
-        ? { wgsl, paramsDecl, hasBackground, hasForeground, gridSize, alias, trailCount: anchors.filter((a) => a.trail).length, filter, additiveLayer: d.additiveLayer }
+        ? { wgsl, paramsDecl, hasBackground, hasForeground, gridSize, alias, trailCount: anchors.filter((a) => a.trail).length, filter, additiveLayer: d.additiveLayer, history: keepsHistory }
         : null
     // No composite is built here. One used to be — a module and two pipelines
     // per effect, then dropped: the composite is static (no user code reaches
@@ -6063,6 +6099,7 @@ export class Engine {
       ? FIELD_LAYER_BLEND_ADDITIVE
       : FIELD_LAYER_BLEND
     let fieldPipeline: GPURenderPipeline | null = null
+    let historyPipeline: GPURenderPipeline | null = null
     if (fieldEffect) {
       const fieldSource = buildFieldShader({ ...fieldEffect, ids: mrtIdsEnabled() })
       const userLineOffset = fieldSource.slice(0, fieldSource.indexOf(wgsl)).split("\n").length - 1
@@ -6111,6 +6148,18 @@ export class Engine {
       }
       try {
         fieldPipeline = await fieldBuild
+        // The step is a second entry point of the same module, on the same
+        // layout: it reads everything the mounts do and writes one target.
+        if (keepsHistory) {
+          historyPipeline = await this.cachedRenderPipeline({
+            label: "history step pipeline",
+            layout: this.fieldPipelineLayout,
+            vertex: { module: fieldModule, entryPoint: "fieldVs" },
+            fragment: { module: fieldModule, entryPoint: "historyFs", targets: [{ format: "rgba16float" }] },
+            primitive: { topology: "triangle-list" },
+            multisample: { count: 1 },
+          })
+        }
       } catch (e) {
         return { ok: false, diagnostics: [e instanceof Error ? e.message : String(e)], mounts, params: d.params, duration: d.duration, readsCast: false }
       }
@@ -6321,6 +6370,7 @@ export class Engine {
         fieldBindGroups: null,
         particles,
         grid,
+        history: historyPipeline ? { pipeline: historyPipeline, textures: null, views: null, fresh: true } : null,
         trails,
         lights,
     }
@@ -6391,6 +6441,7 @@ export class Engine {
       this.releaseParticles()
       this.releaseTrails()
       this.releaseGrid()
+      this.releaseHistory()
       this.effects = []
       this.allocateLightSlots()
       this.anchorTable = EMPTY_ANCHOR_TABLE
@@ -6471,6 +6522,7 @@ export class Engine {
     this.releaseParticles()
     this.releaseTrails()
     this.releaseGrid()
+    this.releaseHistory()
     this.effects = instances
     // Turn the distance field on or off with the list that asked for it. Only
     // rebuilds when the answer CHANGES: the targets are half-res render
@@ -7548,6 +7600,9 @@ export class Engine {
       // the one uniform a field mount already has per effect, and both are the
       // same kind of thing: what is true of THIS effect this frame.
       this.fieldClockScratch[2] = e.subjectMask
+      // Its step, for historyStep: the transport's while scheduled, so a held
+      // frame keeps what it has; the render's otherwise, clamped like the grid's.
+      this.fieldClockScratch[3] = e.window !== null ? e.simStep : Math.min(0.1, Math.max(0, this.frameDelta))
       this.device.queue.writeBuffer(e.fieldClock, 0, this.fieldClockScratch.buffer as ArrayBuffer)
     }
     // ONE PASS PER RESOLUTION, N draws each, in document order — a pair is
@@ -7566,6 +7621,7 @@ export class Engine {
     // The distance field, before anything reads it. Returns immediately when no
     // installed effect names rzCastDistance, which is the common case.
     this.encodeCastDistance(encoder)
+    this.stepHistory(encoder, mounted)
 
     // FILTERS RUN LAST, each in a pass of its own, because each reads the pair
     // the others drew into — a texture no pass may sample while drawing into
@@ -7823,6 +7879,89 @@ export class Engine {
       e.grid?.textures[1].destroy()
       e.grid?.uniform.destroy()
       e.grid = null
+    }
+  }
+
+  private releaseHistory(): void {
+    for (const e of this.effects) {
+      e.history?.textures?.[0].destroy()
+      e.history?.textures?.[1].destroy()
+      e.history = null
+    }
+  }
+
+  /**
+   * Every kept frame at the field's full size, made or remade as needed.
+   * Called where the field bind groups are built, which is every moment the
+   * size or the effect list changes — the groups name these views.
+   */
+  private ensureHistoryTargets(): void {
+    if (!this.device || this.fieldFullW === 0) return
+    const w = Math.max(1, this.fieldFullW)
+    const h = Math.max(1, this.fieldFullH)
+    for (const e of this.effects) {
+      const hist = e.history
+      if (!hist) continue
+      if (hist.textures && hist.textures[0].width === w && hist.textures[0].height === h) continue
+      hist.textures?.[0].destroy()
+      hist.textures?.[1].destroy()
+      const make = (label: string) =>
+        this.device.createTexture({
+          label,
+          size: [w, h],
+          format: "rgba16float",
+          usage:
+            GPUTextureUsage.RENDER_ATTACHMENT |
+            GPUTextureUsage.TEXTURE_BINDING |
+            GPUTextureUsage.COPY_SRC |
+            GPUTextureUsage.COPY_DST,
+        })
+      hist.textures = [make("effect history"), make("effect history (step)")]
+      hist.views = [hist.textures[0].createView(), hist.textures[1].createView()]
+      hist.fresh = true
+    }
+  }
+
+  /**
+   * Step every kept frame: after the scene resolves, before any mount draws.
+   *
+   * The step reads [0] and writes [1], then [1] is copied back — a copy a
+   * frame, which buys bind groups that never have to follow a parity (a filter
+   * already has eight).
+   */
+  private stepHistory(encoder: GPUCommandEncoder, mounted: EffectInstance[]): void {
+    for (const e of mounted) {
+      const hist = e.history
+      if (!hist || !hist.textures || !hist.views) continue
+      // Off: nothing is kept, and what was is not shown again when it returns.
+      if (e.weight <= 0) {
+        hist.fresh = true
+        continue
+      }
+      if (hist.fresh || e.simReset) {
+        encoder
+          .beginRenderPass({
+            label: "history reset",
+            colorAttachments: [{ view: hist.views[0], loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } }],
+          })
+          .end()
+        hist.fresh = false
+      }
+      const pass = encoder.beginRenderPass({
+        label: "history step",
+        colorAttachments: [{ view: hist.views[1], loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } }],
+      })
+      pass.setPipeline(hist.pipeline)
+      // Any of its groups will do: they differ in the layers a filter reads,
+      // which are not drawn yet and which a step has no business reading.
+      pass.setBindGroup(0, e.fieldBindGroups![0])
+      pass.draw(3)
+      pass.end()
+      encoder.copyTextureToTexture(
+        { texture: hist.textures[1] },
+        { texture: hist.textures[0] },
+        [hist.textures[0].width, hist.textures[0].height],
+      )
     }
   }
 
@@ -11625,7 +11764,8 @@ export class Engine {
    * host draws them — Canvas2D handles every script the platform does) with
    * `atlas.rects` saying where each line sits, in 0..1 [u0, vTop, u1, vBottom],
    * and optionally `atlas.columns`: each line typeset vertically in the row
-   * under its rect (see lyrics-api's LAYOUT), for rzLyricColumn.
+   * under its rect (see lyrics-api's LAYOUT), for rzLyricColumn, and a
+   * blurred copy under that for rzLyricColumnGlow.
    * Null clears. A plain buffer write plus at most a texture copy: buffer and
    * atlas are both fixed-size, so nothing re-binds whenever lyrics arrive.
    */
@@ -11646,7 +11786,7 @@ export class Engine {
     // that owns the asset, and that effect re-runs on the very reload that
     // caused this.
     if (!this.device) return
-    this.device.queue.writeBuffer(this.lyricsBuffer, 0, packLyrics(lines ?? [], atlas?.rects, atlas?.columns, atlas?.columnScale))
+    this.device.queue.writeBuffer(this.lyricsBuffer, 0, packLyrics(lines ?? [], atlas?.rects, atlas?.columns, atlas?.columnScale, atlas?.glowScale))
     if (!atlas) return
     const w = Math.min(atlas.width, LYRIC_ATLAS_MAX_W)
     const h = Math.min(atlas.height, LYRIC_ATLAS_MAX_H)
@@ -19047,6 +19187,7 @@ export class Engine {
     // drives offline export with an exact per-frame delta, so a path recorded
     // against this is reproducible where one recorded against wall time is not.
     this.sceneClock += deltaTime
+    this.frameDelta = deltaTime
     this.trailAccum += deltaTime
     this.trailDue = Math.floor(this.trailAccum / TRAIL_DT)
     this.trailAccum -= this.trailDue * TRAIL_DT
