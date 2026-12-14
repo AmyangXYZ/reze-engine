@@ -184,10 +184,13 @@ export interface DissolveCycle {
   backAt: number
   /** Whole again. */
   doneAt: number
+  /** She goes and stays gone: the cycle is played through its departure once
+   *  and never wraps. An effect asks for it with `const DISSOLVE_ONCE = 1`. */
+  once?: boolean
 }
 
 /** The four durations an effect declares, in seconds. */
-export type DissolveTimings = { apart: number; gone: number; back: number; whole: number }
+export type DissolveTimings = { apart: number; gone: number; back: number; whole: number; once?: boolean }
 
 /** Each duration and the name an effect gives it, as a dial or as a constant. */
 export const DISSOLVE_PARAMS = [
@@ -210,7 +213,7 @@ export function dissolveConstants(wgsl: string): DissolveTimings {
     const v = m ? Number(m[1]) : 0
     return Number.isFinite(v) && v > 0 ? v : 0
   }
-  return { apart: one("DISSOLVE_APART"), gone: one("DISSOLVE_GONE"), back: one("DISSOLVE_BACK"), whole: one("DISSOLVE_WHOLE") }
+  return { apart: one("DISSOLVE_APART"), gone: one("DISSOLVE_GONE"), back: one("DISSOLVE_BACK"), whole: one("DISSOLVE_WHOLE"), ...(one("DISSOLVE_ONCE") > 0 ? { once: true } : {}) }
 }
 
 /**
@@ -231,11 +234,17 @@ export function dissolveCycleOf(t: DissolveTimings): DissolveCycle | null {
   const hiddenAt = breakAt + apart
   const backAt = hiddenAt + gone
   const doneAt = backAt + back
-  return { period: doneAt, breakAt, hiddenAt, backAt, doneAt }
+  return { period: doneAt, breakAt, hiddenAt, backAt, doneAt, ...(t.once ? { once: true } : {}) }
 }
 
 /** How much of her is there at one moment of a cycle, 1 whole and 0 gone. */
 export function sampleDissolveCycle(c: DissolveCycle, time: number): number {
+  if (c.once) {
+    // Played through the departure and left there: no wrap, no way back.
+    if (time < c.breakAt) return 1
+    if (time < c.hiddenAt) return 1 - (time - c.breakAt) / Math.max(c.hiddenAt - c.breakAt, 1e-4)
+    return 0
+  }
   const period = Math.max(c.period, 1e-3)
   const t = time - Math.floor(time / period) * period
   if (t >= c.breakAt && t < c.hiddenAt) return 1 - (t - c.breakAt) / Math.max(c.hiddenAt - c.breakAt, 1e-4)

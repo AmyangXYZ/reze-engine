@@ -4013,6 +4013,501 @@ export class Engine {
     }
   }
 
+  // ── Material previews ──────────────────────────────────────────────────
+  //
+  // A shader graph as a library shows it: one sphere, through the REAL
+  // material pipeline. The graph's module binds the engine's whole material
+  // layout (camera, lights, shadow atlas, skin, the material block), so a card
+  // cannot draw one on its own the way an effect card can; here it binds the
+  // same layouts with a stand-in of each: a camera on the sphere, a fixed
+  // studio light (a key from the upper left, the default world's ambient, no
+  // shadow, no fog, no lamps), one identity bone and a neutral material on a
+  // white texture. So a card is the look itself, the same on every scene, and
+  // never the scene it happens to be opened over.
+
+  private preview: {
+    size: number
+    vertices: GPUBuffer[]
+    index: GPUBuffer
+    indexCount: number
+    perFrame: GPUBindGroup
+    perInstance: GPUBindGroup
+    material: GPUBuffer
+    base: GPUTexture
+    targets: GPUTexture[]
+    resolved: GPUTexture[]
+    depth: GPUTexture
+    out: GPUTexture
+    read: GPUBuffer
+    blit: GPURenderPipeline
+    blitGroup: GPUBindGroup
+    owned: GPUBuffer[]
+  } | null = null
+  private previewPipelines = new Map<string, Promise<GPURenderPipeline | null>>()
+  /** Spheres whose pipelines are ready, waiting for the next batch. */
+  private previewPending: { pipeline: GPURenderPipeline; images: (GPUTexture | null)[] | undefined; size: number; resolve: (img: ImageData | null) => void }[] = []
+  private previewTimer: ReturnType<typeof setTimeout> | null = null
+  /** One batch at a time: they share the atlas. */
+  private previewQueue: Promise<unknown> = Promise.resolve()
+  /** Tiles across the atlas: up to PREVIEW_GRID² spheres a draw. */
+  private static readonly PREVIEW_GRID = 4
+
+  /**
+   * Draw a shader graph on a sphere and hand back its pixels: `size` square,
+   * straight alpha, the sphere on a transparent ground. Null when the graph
+   * does not compile or the engine has no device yet.
+   *
+   * FAST FOR A SHELF OF THEM. The cost is the pipeline compile, so every
+   * request starts its own at once and they run side by side (the browser
+   * compiles async pipelines off the main thread, in parallel); whatever is
+   * ready is drawn together, up to sixteen tiles of one atlas in one pass,
+   * with one readback, rather than one sphere, one submit and one wait each.
+   */
+  renderGraphPreview(graph: ShaderGraph, options: { size?: number } = {}): Promise<ImageData | null> {
+    if (!this.device || !this.mainPerFrameBindGroupLayout || !this.shadowAtlasView || !this.sceneTargets) return Promise.resolve(null)
+    const size = Math.max(16, Math.min(256, Math.round(options.size ?? 128)))
+    const compiled = compileGraph(graph, { inlineParams: true, renderClass: "auto", alphaMode: "opaque" })
+    if (!compiled.ok) return Promise.resolve(null)
+    return (async () => {
+      // The graph's own pictures (a ramp, a matcap), fetched beside the compile.
+      const [pipeline, withImages] = await Promise.all([
+        this.previewPipeline(compiled.wgsl),
+        this.withGraphImages({ graph } as StyleGroup),
+      ])
+      this.previewPipelines.delete(compiled.wgsl)
+      if (!pipeline || !this.device) return null
+      const images = this.uploadGroupImages(withImages)
+      return new Promise<ImageData | null>((resolve) => {
+        this.previewPending.push({ pipeline, images, size, resolve })
+        // A moment's grace, so the compiles finishing together share a draw.
+        this.previewTimer ??= setTimeout(() => {
+          this.previewTimer = null
+          this.previewQueue = this.previewQueue.then(() => this.flushPreviews()).catch(() => undefined)
+        }, 12)
+      })
+    })()
+  }
+
+  private async flushPreviews(): Promise<void> {
+    while (this.previewPending.length) {
+      const size = this.previewPending[0].size
+      const per = Engine.PREVIEW_GRID * Engine.PREVIEW_GRID
+      const batch: typeof this.previewPending = []
+      this.previewPending = this.previewPending.filter((x) => {
+        if (x.size !== size || batch.length >= per) return true
+        batch.push(x)
+        return false
+      })
+      let out: (ImageData | null)[] = []
+      try {
+        out = await this.drawPreviewBatch(batch, size)
+      } catch (e) {
+        console.warn(`[preview] ${(e as Error).message}`)
+      }
+      batch.forEach((x, i) => x.resolve(out[i] ?? null))
+    }
+  }
+
+  private previewResources(size: number) {
+    if (this.preview?.size === size) return this.preview
+    this.releasePreview()
+    const device = this.device
+    // An atlas of card-sized tiles, edges by the scene's 4x MSAA: cheaper
+    // than drawing large and filtering down, and the edge is most of a sphere.
+    const s = size * Engine.PREVIEW_GRID
+
+    // ── The sphere: radius 5, about a head's size in MMD units, so noise and
+    // patterns tuned on a character read at the scale they were tuned for.
+    const R = 5
+    // Few triangles: at card size a 32-sided sphere's outline is already round.
+    const LON = 32
+    const LAT = 20
+    const verts: number[] = []
+    const attrs: number[] = []
+    for (let y = 0; y <= LAT; y++) {
+      const v = y / LAT
+      const th = v * Math.PI
+      for (let x = 0; x <= LON; x++) {
+        const u = x / LON
+        const ph = u * Math.PI * 2
+        const nx = Math.sin(th) * Math.cos(ph)
+        const ny = Math.cos(th)
+        const nz = Math.sin(th) * Math.sin(ph)
+        verts.push(nx * R, ny * R, nz * R, nx, ny, nz, u, v)
+        attrs.push(1, 1, 1, 1, u, v)
+      }
+    }
+    const indices: number[] = []
+    for (let y = 0; y < LAT; y++) {
+      for (let x = 0; x < LON; x++) {
+        const a = y * (LON + 1) + x
+        const b = a + LON + 1
+        indices.push(a, b, a + 1, a + 1, b, b + 1)
+      }
+    }
+    const count = (LAT + 1) * (LON + 1)
+    const buffer = (label: string, data: ArrayBufferView, usage: number) => {
+      const b = device.createBuffer({ label, size: Math.ceil(data.byteLength / 4) * 4, usage: usage | GPUBufferUsage.COPY_DST })
+      device.queue.writeBuffer(b, 0, data.buffer, data.byteOffset, data.byteLength)
+      return b
+    }
+    const weights = new Uint8Array(count * 4)
+    for (let i = 0; i < count; i++) weights[i * 4] = 255
+    const vertices = [
+      buffer("preview sphere", new Float32Array(verts), GPUBufferUsage.VERTEX),
+      buffer("preview joints", new Uint16Array(count * 4), GPUBufferUsage.VERTEX),
+      buffer("preview weights", weights, GPUBufferUsage.VERTEX),
+      buffer("preview attributes", new Float32Array(attrs), GPUBufferUsage.VERTEX),
+    ]
+    const index = buffer("preview indices", new Uint32Array(indices), GPUBufferUsage.INDEX)
+
+    // ── The camera: in front of the sphere (the cast faces -Z), a little above.
+    const camera = new Float32Array(40)
+    const fov = (24 * Math.PI) / 180
+    const dist = R / Math.sin(fov / 2) * 1.04
+    const eye = { x: 0, y: dist * 0.12, z: -dist }
+    Mat4.lookAtInto(camera, eye.x, eye.y, eye.z, 0, 0, 0, 0, 1, 0)
+    const near = dist - R * 1.5
+    const far = dist + R * 1.5
+    const proj = new Float32Array(16)
+    if (this.reversedZ) Mat4.perspectiveInto(proj, fov, 1, far, near)
+    else Mat4.perspectiveInto(proj, fov, 1, near, far)
+    camera.set(proj, 16)
+    camera[32] = eye.x
+    camera[33] = eye.y
+    camera[34] = eye.z
+    camera[35] = size
+    camera[36] = 0
+    camera[37] = 1
+    const cameraBuffer = buffer("preview camera", camera, GPUBufferUsage.UNIFORM)
+
+    // ── The light, as Blender's material preview ball has it: a white key from
+    // the upper left, well to the side, so half the sphere turns away and a
+    // ramp's terminator crosses it where it can be seen; a soft neutral fill,
+    // so the shadow side reads as shade rather than murk; and a back light along the rim.
+    // Everything else in the block (shadow, fog, the cast's shadow) is zero,
+    // which is off.
+    const light = new Float32Array(120)
+    light[0] = 0.22
+    light[1] = 0.22
+    light[2] = 0.24
+    light[3] = 0.3
+    const key = new Vec3(0.75, -0.55, 0.35).normalize()
+    light[4] = key.x
+    light[5] = key.y
+    light[6] = key.z
+    light[7] = 0
+    light[8] = 1
+    light[9] = 1
+    light[10] = 1
+    light[11] = 1.1
+    new Uint32Array(light.buffer)[DIR_LAYERS_AT] = ALL_LAYERS
+    // The rim (setRimLight's term): white at 0.5, power 4.
+    light[112] = 0.5
+    light[113] = 0.5
+    light[114] = 0.5
+    light[115] = 4
+    const lightBuffer = buffer("preview light", light, GPUBufferUsage.UNIFORM)
+    // No lamps: a zeroed record reads as a count of none.
+    const lampsBuffer = device.createBuffer({ label: "preview lamps (none)", size: this.lightsData.byteLength, usage: GPUBufferUsage.STORAGE })
+
+    const env = this.worldEquirectView ?? this.fallbackEquirectView
+    const perFrame = device.createBindGroup({
+      label: "preview per-frame bind group",
+      layout: this.mainPerFrameBindGroupLayout,
+      entries: [
+        { binding: 0, resource: { buffer: cameraBuffer } },
+        { binding: 1, resource: { buffer: lightBuffer } },
+        { binding: 2, resource: this.materialSampler },
+        { binding: 3, resource: this.shadowAtlasView },
+        { binding: 4, resource: this.shadowComparisonSampler },
+        { binding: 5, resource: { buffer: this.shadowLightVPBuffer } },
+        { binding: 6, resource: { buffer: lampsBuffer } },
+        { binding: 8, resource: env },
+        { binding: 9, resource: this.cookieView },
+        { binding: 10, resource: this.castShadowView },
+        { binding: 11, resource: this.probeFallbackView },
+        { binding: 12, resource: { buffer: this.probeOffBuffer } },
+      ],
+    })
+
+    // ── One bone, and the object's own light: the rim on, no ambient of its
+    // own, the default layer.
+    const identity = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1])
+    const skin = buffer("preview skin", identity, GPUBufferUsage.STORAGE)
+    const objectLight = new Float32Array(692)
+    objectLight[96] = 1
+    objectLight[97] = HAIR_OVER_EYES_DEFAULT
+    objectLight[98] = 1
+    new Uint32Array(objectLight.buffer)[0] = RENDERING_LAYER_DEFAULT
+    const objectBuffer = buffer("preview object light", objectLight, GPUBufferUsage.UNIFORM)
+    const perInstance = device.createBindGroup({
+      label: "preview per-instance bind group",
+      layout: this.mainPerInstanceBindGroupLayout,
+      entries: [
+        { binding: 0, resource: { buffer: skin } },
+        { binding: 1, resource: { buffer: objectBuffer } },
+      ],
+    })
+
+    // ── A light grey, 0.67: a little darker than Blender's default 0.8
+    // because the toon looks are built bright (HSR's raise the texture's value
+    // ×1.85) and on 0.8 they all came out white discs; 0.5 read as dull grey. IN THE TEXTURE, not only the diffuse
+    // colour: a toon look paints its texture's colour straight. The diffuse is
+    // 1, so a look that multiplies the two sees 0.67 as well. MMD's usual
+    // ambient and a soft specular; whole, no normal map.
+    const mat = new Float32Array(20)
+    mat.set([1, 1, 1, 1, 0.5, 0.5, 0.5, 20, 0.2, 0.2, 0.2, 0, -1, 0, 0, 1, 0, 0, 1, 0])
+    const material = buffer("preview material", mat, GPUBufferUsage.UNIFORM)
+    const base = device.createTexture({
+      label: "preview base colour (0.67 grey)",
+      size: [1, 1],
+      format: "rgba8unorm-srgb",
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    })
+    // 0.67 linear is 214 in sRGB.
+    device.queue.writeTexture({ texture: base }, new Uint8Array([214, 214, 214, 255]), { bytesPerRow: 4 }, [1, 1])
+
+    // ── Targets: the scene pass's own attachments, then the card.
+    // Multisampled, as the scene's; colour and aux resolve for the blit.
+    const targets = this.sceneTargets.map((t, i) =>
+      device.createTexture({
+        label: `preview target ${i}`,
+        size: [s, s],
+        format: t.format,
+        sampleCount: Engine.MULTISAMPLE_COUNT,
+        usage: GPUTextureUsage.RENDER_ATTACHMENT,
+      }),
+    )
+    const resolved = this.sceneTargets.slice(0, 2).map((t, i) =>
+      device.createTexture({
+        label: `preview resolve ${i}`,
+        size: [s, s],
+        format: t.format,
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+      }),
+    )
+    const depth = device.createTexture({
+      label: "preview depth",
+      size: [s, s],
+      format: this.depthFormat,
+      sampleCount: Engine.MULTISAMPLE_COUNT,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT,
+    })
+    const out = device.createTexture({
+      label: "preview cards",
+      size: [s, s],
+      format: "rgba8unorm",
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+    })
+    const row = Math.ceil((s * 4) / 256) * 256
+    const read = device.createBuffer({ label: "preview read", size: row * s, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST })
+
+    // ── The blit: the resolved colour un-premultiplied by the coverage the aux target accumulated, and
+    // the Khronos neutral tone map, so a white surface lit at 1 reads white.
+    const blitModule = device.createShaderModule({
+      label: "preview blit",
+      code: /* wgsl */ `
+@group(0) @binding(0) var hdr: texture_2d<f32>;
+@group(0) @binding(1) var aux: texture_2d<f32>;
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+  let p = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+  return vec4f(p * 2.0 - 1.0, 0.0, 1.0);
+}
+fn neutral(color: vec3f) -> vec3f {
+  var c = max(color, vec3f(0.0));
+  let x = min(c.r, min(c.g, c.b));
+  let offset = select(0.04, x - 6.25 * x * x, x < 0.08);
+  c = c - vec3f(offset);
+  let peak = max(c.r, max(c.g, c.b));
+  let start = 0.76;
+  if (peak >= start) {
+    let d = 1.0 - start;
+    let np = 1.0 - d * d / (peak + d - start);
+    c = c * (np / peak);
+    let g = 1.0 - 1.0 / (0.15 * (peak - np) + 1.0);
+    c = mix(c, vec3f(np), g);
+  }
+  c = clamp(c, vec3f(0.0), vec3f(1.0));
+  return select(1.055 * pow(c, vec3f(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3f(0.0031308));
+}
+@fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f {
+  let q = vec2i(p.xy);
+  let c = textureLoad(hdr, q, 0).rgb;
+  let a = clamp(textureLoad(aux, q, 0).g, 0.0, 1.0);
+  if (a <= 0.0) { return vec4f(0.0); }
+  return vec4f(neutral(c / a), a);
+}
+`,
+    })
+    const blit = device.createRenderPipeline({
+      label: "preview blit",
+      layout: "auto",
+      vertex: { module: blitModule, entryPoint: "vs" },
+      fragment: { module: blitModule, entryPoint: "fs", targets: [{ format: "rgba8unorm" }] },
+    })
+    const blitGroup = device.createBindGroup({
+      label: "preview blit bind group",
+      layout: blit.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: resolved[0].createView() },
+        { binding: 1, resource: resolved[1].createView() },
+      ],
+    })
+
+    this.preview = {
+      size,
+      vertices,
+      index,
+      indexCount: indices.length,
+      perFrame,
+      perInstance,
+      material,
+      base,
+      targets,
+      resolved,
+      depth,
+      out,
+      read,
+      blit,
+      blitGroup,
+      owned: [cameraBuffer, lightBuffer, lampsBuffer, skin, objectBuffer],
+    }
+    return this.preview
+  }
+
+  private releasePreview() {
+    const p = this.preview
+    if (!p) return
+    for (const b of [...p.vertices, p.index, p.material, p.read, ...p.owned]) b.destroy()
+    for (const t of [p.base, ...p.targets, ...p.resolved, p.depth, p.out]) t.destroy()
+    this.preview = null
+  }
+
+  private previewPipeline(wgsl: string): Promise<GPURenderPipeline | null> {
+    // NOT KEPT past the card it drew: a library is dozens of graphs, and a
+    // pipeline each held for the session is memory spent on pictures the host
+    // already has (it keeps the pixels). Only in flight, so two asks for one
+    // graph share a compile.
+    let p = this.previewPipelines.get(wgsl)
+    if (!p) {
+      // Its own module, outside the shared cache: a shelf of previews would
+      // push the scene's own modules out of it.
+      const module = this.device.createShaderModule({ label: "material preview", code: wgsl })
+      p = this.device
+        .createRenderPipelineAsync(
+          this.renderPipelineDesc({
+            label: "material preview",
+            layout: this.mainPipelineLayout,
+            shaderModule: module,
+            vertexBuffers: this.materialVertexBufferLayouts,
+            fragmentTargets: this.sceneTargets,
+            cullMode: "none",
+            depthStencil: { format: this.depthFormat, depthWriteEnabled: true, depthCompare: this.depthAhead },
+          }),
+        )
+        .catch((e) => {
+          console.warn(`[preview] ${(e as Error).message}`)
+          return null
+        })
+      this.previewPipelines.set(wgsl, p)
+    }
+    return p
+  }
+
+  private async drawPreviewBatch(
+    batch: { pipeline: GPURenderPipeline; images: (GPUTexture | null)[] | undefined }[],
+    size: number,
+  ): Promise<(ImageData | null)[]> {
+    if (!this.device || !batch.length) return []
+    const p = this.previewResources(size)
+    const device = this.device
+    const grid = Engine.PREVIEW_GRID
+    const s = size * grid
+    const encoder = device.createCommandEncoder({ label: "material previews" })
+    const pass = encoder.beginRenderPass({
+      label: "material previews",
+      colorAttachments: p.targets.map((t, i) => ({
+        view: t.createView(),
+        resolveTarget: p.resolved[i]?.createView(),
+        clearValue: { r: 0, g: 0, b: 0, a: 0 },
+        loadOp: "clear" as GPULoadOp,
+        storeOp: (i < 2 ? "store" : "discard") as GPUStoreOp,
+      })),
+      depthStencilAttachment: {
+        view: p.depth.createView(),
+        depthClearValue: this.depthClear,
+        depthLoadOp: "clear",
+        depthStoreOp: "discard",
+        ...(this.depthFormat.includes("stencil")
+          ? { stencilClearValue: 0, stencilLoadOp: "clear" as GPULoadOp, stencilStoreOp: "discard" as GPUStoreOp }
+          : {}),
+      },
+    })
+    pass.setVertexBuffer(0, p.vertices[0])
+    pass.setVertexBuffer(1, p.vertices[1])
+    pass.setVertexBuffer(2, p.vertices[2])
+    pass.setVertexBuffer(4, p.vertices[3])
+    pass.setIndexBuffer(p.index, "uint32")
+    batch.forEach((item, i) => {
+      // Its own tile: the viewport maps the sphere's frame onto it.
+      const x = (i % grid) * size
+      const y = Math.floor(i / grid) * size
+      pass.setViewport(x, y, size, size, 0, 1)
+      pass.setScissorRect(x, y, size, size)
+      pass.setPipeline(item.pipeline)
+      pass.setBindGroup(0, p.perFrame)
+      pass.setBindGroup(1, p.perInstance)
+      pass.setBindGroup(
+        2,
+        this.createMaterialBindGroup(
+          "preview material",
+          [
+            { binding: 0, resource: p.base.createView() },
+            { binding: 1, resource: { buffer: p.material } },
+            { binding: 2, resource: this.fallbackMaterialTexture.createView() },
+            { binding: 3, resource: this.fallbackMaterialTexture.createView() },
+          ],
+          this.zeroStyleBuffer,
+          item.images,
+        ),
+      )
+      pass.drawIndexed(p.indexCount)
+    })
+    pass.end()
+    const blit = encoder.beginRenderPass({
+      label: "material previews blit",
+      colorAttachments: [{ view: p.out.createView(), clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: "clear", storeOp: "store" }],
+    })
+    blit.setPipeline(p.blit)
+    blit.setBindGroup(0, p.blitGroup)
+    blit.draw(3)
+    blit.end()
+    const row = Math.ceil((s * 4) / 256) * 256
+    // Only the rows the batch used.
+    const rows = Math.ceil(batch.length / grid) * size
+    encoder.copyTextureToBuffer({ texture: p.out }, { buffer: p.read, bytesPerRow: row }, [s, rows])
+    device.queue.submit([encoder.finish()])
+
+    try {
+      await p.read.mapAsync(GPUMapMode.READ, 0, row * rows)
+      const src = new Uint8Array(p.read.getMappedRange(0, row * rows))
+      return batch.map((_, i) => {
+        const x = (i % grid) * size
+        const y = Math.floor(i / grid) * size
+        const pixels = new Uint8ClampedArray(size * size * 4)
+        for (let r = 0; r < size; r++) {
+          const at = (y + r) * row + x * 4
+          pixels.set(src.subarray(at, at + size * 4), r * size * 4)
+        }
+        return new ImageData(pixels, size, size)
+      })
+    } finally {
+      p.read.unmap()
+      for (const item of batch) for (const t of item.images ?? []) t?.destroy()
+    }
+  }
+
   /**
    * The light arriving at points the caller names — a face, a hand, a spot on
    * the floor — facing the normal given: the sun's shadow, facing and colour,
@@ -20471,7 +20966,9 @@ export class Engine {
         transport ??= this.transportTime()
         v = scheduledDissolve(fx.window, cycle, transport)
       } else {
-        v = sampleDissolveCycle(cycle, this.sceneClock)
+        // A one-shot counts from when the effect was put on, as the effect's
+        // own `time` does; a repeating cycle keeps the scene's clock.
+        v = sampleDissolveCycle(cycle, cycle.once ? this.sceneClock - fx.epochScene : this.sceneClock)
       }
       for (const subject of this.castSubjectNames(fx.subjects)) put(subject, v)
     }

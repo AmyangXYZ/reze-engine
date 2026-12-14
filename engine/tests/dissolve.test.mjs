@@ -97,7 +97,25 @@ test("the engine evaluates dissolves before the cast is written", () => {
   // The effect's own cycle: its dials where it declares them, its clips when it has them.
   const fn = src.slice(src.indexOf("private evaluateDissolves"), src.indexOf("\n  }", src.indexOf("private evaluateDissolves")))
   assert.match(fn, /scheduledDissolve\(fx\.window, cycle, transport\)/)
-  assert.match(fn, /sampleDissolveCycle\(cycle, this\.sceneClock\)/)
+  assert.match(fn, /sampleDissolveCycle\(cycle, cycle\.once \? this\.sceneClock - fx\.epochScene : this\.sceneClock\)/)
   assert.match(src, /const slot = fx\.paramLayout\.get\(name\)\n\s*if \(slot\) t\[key\] = Math\.max\(0, fx\.paramsData\[slot\.offset\]\)/)
   assert.match(src, /dissolve: d\.dissolve \? dissolveConstants\(authored\) : null/)
+})
+
+test("a one-shot dissolve goes once and stays gone", () => {
+  // `const DISSOLVE_ONCE = 1`: she is whole for the wait, comes apart, and is
+  // not brought back, however long the clock runs on.
+  assert.equal(dissolveConstants("const DISSOLVE_APART = 0.5;\nconst DISSOLVE_ONCE = 1;").once, true)
+  assert.equal(dissolveConstants("const DISSOLVE_APART = 0.5;").once, undefined)
+  const once = dissolveCycleOf({ ...TIMINGS, once: true })
+  near(sampleDissolveCycle(once, 0), 1, "standing there")
+  near(sampleDissolveCycle(once, 3.25), 0.5, "halfway apart")
+  near(sampleDissolveCycle(once, 3.6), 0, "gone")
+  near(sampleDissolveCycle(once, 4.4), 0, "not coming back")
+  near(sampleDissolveCycle(once, 400), 0, "nor on any later turn")
+  // On a clip she goes at its start, stays gone to its end, and is whole outside it.
+  const windows = [{ start: 10, end: 30 }]
+  near(scheduledDissolve(windows, once, 10.25), 0.5, "the clip opens on the departure")
+  near(scheduledDissolve(windows, once, 29), 0, "gone for the rest of the clip")
+  near(scheduledDissolve(windows, once, 31), 1, "whole once the clip is over")
 })

@@ -108,10 +108,10 @@ function prelude(renderClass: RenderClass, alphaMode: AlphaMode, blend: StyleBle
     renderClass === "eye" ? "" : "\n  n = select(-n, n, dot(n, v) >= 0.0);"
   // The material's own normal map (Engine.setMaterialNormalMap), before anything
   // reads n: the graph, the shadow lookup and the lamps all see the surface it
-  // describes. Eyes and hair are left as authored: an eye shades by its own
-  // normals, and hair's bands break up under relief.
+  // describes. Hair takes one like any surface (strand relief). Eyes are left
+  // as authored: an eye shades by its own normals.
   const ownNormal =
-    renderClass === "eye" || renderClass === "hair"
+    renderClass === "eye"
       ? ""
       : `
   if (material.normalStrength > 0.0) {
