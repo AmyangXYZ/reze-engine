@@ -219,6 +219,15 @@ struct MaterialUniforms {
   // engine writes the value into that copy as well as into the live buffer: a
   // face morphing while she dissolves must not come back solid for those frames.
   dissolve: f32,
+  // The material's own normal map (binding 9): how far it tilts the shading
+  // normal, zero for a material without one, and whether its green runs the
+  // other way (a DirectX map on an OpenGL reader). The block grew by a row
+  // for these; the sixteen floats before them sit where they always did.
+  normalStrength: f32,
+  normalFlip: f32,
+  // How many times it repeats across the material's UVs: 1 lays it as painted,
+  // more tiles it as a detail map (a weave, a grain).
+  normalScale: f32,
 };
 
 struct VertexOutput {
@@ -415,6 +424,10 @@ fn rzMainLight() -> u32 {
 @group(2) @binding(6) var groupTexture1: texture_2d<f32>;
 @group(2) @binding(7) var groupTexture2: texture_2d<f32>;
 @group(2) @binding(8) var groupTexture3: texture_2d<f32>;
+// The MATERIAL's own normal map (Engine.setMaterialNormalMap), under whatever
+// look it wears: fs() tilts its shading normal by it before the graph runs.
+// Not a group slot, so a look that fills all four of those still takes it.
+@group(2) @binding(9) var materialNormalTexture: texture_2d<f32>;
 
 // Four-bone blended normals can cancel to ~zero on physics-driven parts
 // (opposing bone rotations at 50/50 weights) — normalize(0) is 0/0 = NaN,

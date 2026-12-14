@@ -194,6 +194,7 @@ import type {
   ApplyStyleGroupResult,
   ApplyStyleGroupsResult,
   GroupDiagnostic,
+  GroupImageSource,
   StyleGroup,
 } from "./graph/style-group"
 import { DEFAULT_GRAPH } from "./graph/presets/default"
@@ -1178,6 +1179,8 @@ interface ModelInstance {
   assetReader: AssetReader
   gpuBuffers: GPUBuffer[]
   textureCacheKeys: string[]
+  /** Each material's own normal map (setMaterialNormalMap), by material name. */
+  materialNormals: Map<string, GPUTexture>
   vertexBuffer: GPUBuffer
   indexBuffer: GPUBuffer
   jointsBuffer: GPUBuffer
@@ -9489,6 +9492,8 @@ export class Engine {
         { binding: 6, visibility: GPUShaderStage.FRAGMENT, texture: {} },
         { binding: 7, visibility: GPUShaderStage.FRAGMENT, texture: {} },
         { binding: 8, visibility: GPUShaderStage.FRAGMENT, texture: {} },
+        // The material's own normal map (setMaterialNormalMap).
+        { binding: 9, visibility: GPUShaderStage.FRAGMENT, texture: {} },
       ],
     })
 
@@ -13886,6 +13891,8 @@ export class Engine {
     // destroyed below, and would otherwise go on drawing from them.
     this.nativeLooks?.remove(name)
     inst.model.stop()
+    for (const tex of inst.materialNormals.values()) tex.destroy()
+    inst.materialNormals.clear()
     for (const path of inst.textureCacheKeys) {
       const tex = this.textureCache.get(path)
       if (!tex) continue
@@ -15027,6 +15034,11 @@ export class Engine {
       const tex = groupImages?.[i] ?? this.fallbackMaterialTexture
       slots.push({ binding: 5 + i, resource: tex.createView() })
     }
+    // The material's normal map rides the base entries once it has one
+    // (setMaterialNormalMap); until then the slot is white and never sampled.
+    if (!baseEntries.some((e) => e.binding === 9)) {
+      slots.push({ binding: 9, resource: this.fallbackMaterialTexture.createView() })
+    }
     return this.device.createBindGroup({
       label,
       layout: this.mainPerMaterialBindGroupLayout,
@@ -15111,6 +15123,78 @@ export class Engine {
     }
     if (patch.specular) {
       this.device.queue.writeBuffer(buffer, 32, new Float32Array(patch.specular))
+    }
+    return true
+  }
+
+  /**
+   * Give a material its own normal map, or take it away (`image` null).
+   *
+   * It works under WHATEVER look the material wears, and ungrouped: the
+   * fragment shader tilts the shading normal by it before the graph runs, so a
+   * look needs no node for it and a look that fills all four group slots still
+   * takes it. A graph that reads a normal map of its own (`normal_map` on a
+   * group slot) is a different channel and is left alone; give a material one
+   * or the other.
+   *
+   * `image` omitted keeps the map and moves only the dials, which is a uniform
+   * write: a strength slider can call this every frame.
+   *
+   * `strength` scales the tilt as the normal_map node's does (1 as painted, 0
+   * off). `flipGreen` reads a map painted for the other handedness (DirectX
+   * against OpenGL). `scale` repeats it across the material's UVs: 1 lays it as
+   * painted, more tiles it as a detail map (a weave, a grain), and the tilt
+   * keeps the UVs' own directions either way. The source is taken as data,
+   * never colour, and gets mips.
+   */
+  setMaterialNormalMap(
+    modelName: string,
+    materialName: string,
+    image: GroupImageSource | null | undefined,
+    options: { strength?: number; flipGreen?: boolean; scale?: number } = {},
+  ): boolean {
+    const inst = this.modelInstances.get(modelName)
+    if (!inst) return false
+    const index = inst.materialNames.indexOf(materialName)
+    if (index < 0) return false
+    if (image !== undefined) {
+      const previous = inst.materialNormals.get(materialName)
+      const tex = image
+        ? (this.uploadGroupImages({ id: `normal: ${materialName}` } as StyleGroup, [{ source: image, mipmaps: true }])?.[0] ?? null)
+        : null
+      if (tex) inst.materialNormals.set(materialName, tex)
+      else inst.materialNormals.delete(materialName)
+      // Every draw of this material: the base entries are what a regroup
+      // rebuilds from, so the map follows the material from look to look.
+      for (const dc of inst.drawCalls) {
+        if (!dc.baseBindGroupEntries || dc.materialName !== materialName) continue
+        const kept = dc.baseBindGroupEntries.filter((e) => e.binding !== 9)
+        dc.baseBindGroupEntries.length = 0
+        dc.baseBindGroupEntries.push(...kept)
+        if (tex) dc.baseBindGroupEntries.push({ binding: 9, resource: tex.createView() })
+        const install = dc.groupId ? inst.styleGroups.get(dc.groupId) : undefined
+        dc.bindGroup = this.createMaterialBindGroup(
+          `material: ${dc.materialName}`,
+          dc.baseBindGroupEntries,
+          install ? install.uniformBuffer : this.zeroStyleBuffer,
+          install?.imagesByMaterial?.[dc.materialName] ?? install?.images,
+        )
+      }
+      // A bundle holds the bind group it recorded (see upsertStyleGroup).
+      this.bundlesDirty = true
+      previous?.destroy()
+    }
+    const has = inst.materialNormals.has(materialName)
+    const scale = options.scale !== undefined && options.scale > 0 ? options.scale : 1
+    const dials = new Float32Array([has ? Math.max(options.strength ?? 1, 0) : 0, options.flipGreen ? 1 : 0, scale])
+    this.device.queue.writeBuffer(inst.materialUniformBuffers[index], 64, dials)
+    // The morph path rebuilds the block from its base copy (see writeDissolve).
+    for (const t of inst.materialMorphTargets ?? []) {
+      if (t.materialName !== materialName) continue
+      t.base[16] = dials[0]
+      t.base[17] = dials[1]
+      t.base[18] = dials[2]
+      t.last[16] = Number.NaN
     }
     return true
   }
@@ -16796,6 +16880,7 @@ export class Engine {
       assetReader,
       gpuBuffers,
       textureCacheKeys: [],
+      materialNormals: new Map(),
       vertexBuffer,
       indexBuffer,
       jointsBuffer,
@@ -17634,8 +17719,9 @@ export class Engine {
     if (inst.materialMorphTargets) this.applyMaterialMorphs(inst)
   }
 
-  /** Matches the WGSL MaterialUniforms struct in common.ts — 64 bytes
-   *  (diffuse+alpha | ambient+shininess | specular+sphereMode | headIdx+pad). */
+  /** Matches the WGSL MaterialUniforms struct in common.ts — 80 bytes
+   *  (diffuse+alpha | ambient+shininess | specular+sphereMode | headIdx+ids+
+   *  dissolve | normal strength+flip+scale+pad). */
   private materialUniformData(
     mat: Material,
     sphereMode: number,
@@ -17647,7 +17733,7 @@ export class Engine {
     materialId: number,
     objectId: number,
   ): Float32Array {
-    const data = new Float32Array(16)
+    const data = new Float32Array(20)
     data[0] = mat.diffuse[0]
     data[1] = mat.diffuse[1]
     data[2] = mat.diffuse[2]

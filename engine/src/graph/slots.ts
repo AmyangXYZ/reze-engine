@@ -106,6 +106,19 @@ function prelude(renderClass: RenderClass, alphaMode: AlphaMode, blend: StyleBle
   // shade as authored.
   const flip =
     renderClass === "eye" ? "" : "\n  n = select(-n, n, dot(n, v) >= 0.0);"
+  // The material's own normal map (Engine.setMaterialNormalMap), before anything
+  // reads n: the graph, the shadow lookup and the lamps all see the surface it
+  // describes. Eyes and hair are left as authored: an eye shades by its own
+  // normals, and hair's bands break up under relief.
+  const ownNormal =
+    renderClass === "eye" || renderClass === "hair"
+      ? ""
+      : `
+  if (material.normalStrength > 0.0) {
+    let rz_nm = textureSample(materialNormalTexture, diffuseSampler, input.uv * material.normalScale).rgb;
+    let rz_g = select(rz_nm.g, 1.0 - rz_nm.g, material.normalFlip > 0.5);
+    n = node_normal_map(vec3f(rz_nm.r, rz_g, rz_nm.b), material.normalStrength, n, input.worldPos, input.uv);
+  }`
   return `@fragment fn fs(input: VertexOutput) -> FSOut {
 ${PLAIN_SAMPLE}  // The see-through window (#xray): her clothes are not drawn inside it.
   if (rz_xray_cut(input.position, material.materialId)) { discard; }
@@ -145,7 +158,7 @@ ${discard}
   }
 
   var n = safe_normal(input.normal);
-  let v = normalize(camera.viewPos - input.worldPos);${flip}
+  let v = normalize(camera.viewPos - input.worldPos);${flip}${ownNormal}
 ${gate}
   // The key: the directional light this draw's layers take — the sun unless a
   // light on its own layer stands in. The shadow stays the sun's atlas, as the

@@ -267,7 +267,9 @@ test("the ids ride the material uniform's existing padding", () => {
   // binding and this comment would be the only warning.
   assert.match(engine, /data\[13\] = materialId/)
   assert.match(engine, /data\[14\] = objectId/)
-  assert.match(engine, /const data = new Float32Array\(16\)/, "the block must not have grown")
+  // Twenty since the material's own normal map: its strength and flip are a
+  // fifth row AFTER the sixteen, so nothing here moved and nothing new is bound.
+  assert.match(engine, /const data = new Float32Array\(20\)/, "the ids' row must stay where it was")
 })
 
 test("a morphing material keeps its id", () => {
