@@ -119,3 +119,31 @@ test("a one-shot dissolve goes once and stays gone", () => {
   near(scheduledDissolve(windows, once, 29), 0, "gone for the rest of the clip")
   near(scheduledDissolve(windows, once, 31), 1, "whole once the clip is over")
 })
+
+test("an effect can ask to come apart in patches", () => {
+  // `const DISSOLVE_PATCHES = 1` picks the patch pattern for its subjects; the
+  // materials carry it as 2 added to what is left, read back by every pass.
+  assert.equal(dissolveConstants("const DISSOLVE_APART = 0.5;\nconst DISSOLVE_PATCHES = 1;").patches, true)
+  assert.equal(dissolveConstants("const DISSOLVE_APART = 0.5;").patches, undefined)
+  const engine = readFileSync(new URL("../src/engine.ts", import.meta.url), "utf8")
+  assert.match(engine, /this\.setModelDissolve\(name, v, inPatches\.has\(name\), sweeps\.get\(name\) \?\? 0\)/)
+  assert.match(engine, /return left \+ \(inst\.dissolvePatches \? 2 : 0\)/)
+  const common = readFileSync(new URL("../src/shaders/materials/common.ts", import.meta.url), "utf8")
+  assert.match(common, /if \(d >= 1\.5\) \{ return rz_dissolve_patches\(restPos\) - \(d - 2\.0\); \}/)
+})
+
+test("an effect can ask for a sweep: a front that crosses her from one side", () => {
+  // `const DISSOLVE_SWEEP = 1..6` (or a dial of that name, an enum in the same
+  // order): top, bottom, her left, her right, front, back go first. The
+  // material float then carries where the front stands along that axis.
+  assert.equal(dissolveConstants("const DISSOLVE_APART = 2;\nconst DISSOLVE_SWEEP = 2;").sweep, 2)
+  assert.equal(dissolveConstants("const DISSOLVE_APART = 2;").sweep, undefined)
+  const engine = readFileSync(new URL("../src/engine.ts", import.meta.url), "utf8")
+  assert.match(engine, /return 1000 \* k \+ 500 \+ Math\.max\(-400, Math\.min\(400, front\)\)/)
+  assert.match(engine, /if \(left >= 0\.9995\) return 1\n/, "whole is plain 1 whichever way she goes")
+  const common = readFileSync(new URL("../src/shaders/materials/common.ts", import.meta.url), "utf8")
+  assert.match(common, /return \(rz_dissolve_sweep\(restPos, i32\(k\)\) - \(d - 1000\.0 \* k - 500\.0\)\) \/ 8\.0;/)
+  // The axis table is written twice, in the shader and where the front is placed.
+  assert.match(common, /if \(k == 2\) \{ return vec3f\(0\.0, -1\.0, 0\.0\); \}/)
+  assert.match(engine, /const sign = k === 1 \|\| k === 3 \|\| k === 6 \? 1 : -1/)
+})

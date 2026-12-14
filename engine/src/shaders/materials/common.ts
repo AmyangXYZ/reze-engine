@@ -225,9 +225,13 @@ struct MaterialUniforms {
   // for these; the sixteen floats before them sit where they always did.
   normalStrength: f32,
   normalFlip: f32,
-  // How many times it repeats across the material's UVs: 1 lays it as painted,
-  // more tiles it as a detail map (a weave, a grain).
-  normalScale: f32,
+  // How it lies on the material's UVs, about their centre: how many times it
+  // repeats each way (1 lays it as painted, more tiles it as a detail map: a
+  // weave, a grain), how far it is slid, in UV units, and how far it is
+  // turned, in radians (a slanted grain made to run level). A sixth row.
+  normalScale: vec2f,
+  normalOffset: vec2f,
+  normalRotate: f32,
 };
 
 struct VertexOutput {
@@ -761,6 +765,86 @@ fn rz_dissolve_threshold(restPos: vec3f) -> f32 {
   let grit = rz_dissolve_hash(floor(restPos / (RZ_DISSOLVE_GRAIN * RZ_DISSOLVE_GRIT)));
   let clump = rz_dissolve_field(restPos / RZ_DISSOLVE_GRAIN) - 0.5;
   return fract(grit + clump * RZ_DISSOLVE_CLUMP);
+}
+
+/**
+ * THE OTHER WAY TO COME APART: in patches. The speckle above thins her evenly,
+ * which at a glance is a body going dim, whole until most of it is gone. Here
+ * the threshold is a smooth field a hand across, so from the first moment
+ * visible pieces of her are missing and the holes grow until they meet. A
+ * little grit feathers each hole's edge.
+ *
+ * The field is value noise, which piles up in the middle; the smoothstep
+ * spreads it back out so pieces go from the start and not all at half way.
+ * An effect asks for it with const DISSOLVE_PATCHES = 1.
+ */
+fn rz_dissolve_patches(restPos: vec3f) -> f32 {
+  let grit = rz_dissolve_hash(floor(restPos / (RZ_DISSOLVE_GRAIN * RZ_DISSOLVE_GRIT)));
+  let f = rz_dissolve_field(restPos / 1.3) * 0.66 + rz_dissolve_field(restPos / 0.45 + vec3f(7.3)) * 0.34;
+  return clamp(smoothstep(0.27, 0.73, f) * 0.86 + grit * 0.14, 0.0, 1.0);
+}
+
+/**
+ * THE THIRD WAY: A SWEEP. The two above take her apart everywhere at once,
+ * which is a body fading. A sweep is a FRONT that crosses her from one side to
+ * the other: ahead of it she is whole, behind it she is gone, and the leaving
+ * happens along one ragged line, which is where an effect puts its dust.
+ *
+ * Along one of her own axes, in the bind pose like everything here, so the
+ * front stays where it is on her as she moves: from her head down, her feet
+ * up, either side, front or back. How far along the axis a piece sits, pushed
+ * about by the same field the patches use so the front is torn and not ruled.
+ * An effect asks for it with const DISSOLVE_SWEEP = 1..6 (or a dial of that
+ * name): top, bottom, her left, her right, front, back go first.
+ */
+/**
+ * How long a stretch of her is coming apart at once, in model units. Not a
+ * line that travels: across this stretch she thins as fine speckle, nearly
+ * whole at its far end and nearly gone at its near one.
+ */
+const RZ_SWEEP_BAND: f32 = 6.0;
+fn rz_dissolve_sweep_axis(k: i32) -> vec3f {
+  if (k == 2) { return vec3f(0.0, -1.0, 0.0); }
+  if (k == 3) { return vec3f(1.0, 0.0, 0.0); }
+  if (k == 4) { return vec3f(-1.0, 0.0, 0.0); }
+  if (k == 5) { return vec3f(0.0, 0.0, -1.0); }
+  if (k == 6) { return vec3f(0.0, 0.0, 1.0); }
+  return vec3f(0.0, 1.0, 0.0);
+}
+fn rz_dissolve_sweep(restPos: vec3f, k: i32) -> f32 {
+  // The speckle's own threshold, spread along the axis, and a slow wander so
+  // the stretch is not a level band.
+  let tear = (rz_dissolve_threshold(restPos) - 0.5) * RZ_SWEEP_BAND
+    + (rz_dissolve_field(restPos / 2.2) - 0.5) * 1.6;
+  return dot(restPos, rz_dissolve_sweep_axis(k)) + tear;
+}
+
+/**
+ * HOW A MATERIAL'S DISSOLVE IS WRITTEN, one float, and how every pass that
+ * draws the body reads it back, so they all agree about which pieces are gone:
+ *   0..1               how much is left, coming apart as speckle;
+ *   2..3               the same, 2 added: in patches;
+ *   1000 k + 500 + f   a sweep along axis k (1..6), the front standing at f
+ *                      along it in model units: what lies past f is gone.
+ * Whole is always plain 1, whichever way she was going.
+ */
+fn rz_dissolve_on(d: f32) -> bool {
+  return d >= 900.0 || rz_dissolve_left(d) < 0.9995;
+}
+/** How much is left, 0..1, for the two that count it; a sweep is mid-way. */
+fn rz_dissolve_left(d: f32) -> f32 {
+  if (d >= 900.0) { return 0.5; }
+  return select(d, d - 2.0, d >= 1.5);
+}
+/** How far past going this piece is: above 0 it is gone, and just under 0 it
+ *  is at the front (the colour pass burns there). In threshold units. */
+fn rz_dissolve_gap(restPos: vec3f, d: f32) -> f32 {
+  if (d >= 900.0) {
+    let k = floor(d / 1000.0 + 0.0001);
+    return (rz_dissolve_sweep(restPos, i32(k)) - (d - 1000.0 * k - 500.0)) / 8.0;
+  }
+  if (d >= 1.5) { return rz_dissolve_patches(restPos) - (d - 2.0); }
+  return rz_dissolve_threshold(restPos) - d;
 }
 `
 

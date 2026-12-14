@@ -119,7 +119,7 @@ override CUTOFF: f32 = 0.5;
   // the colour pass throws away would punch holes that occlude the floor behind
   // her: you would see sky through her, which is the failure this line exists
   // to prevent.
-  if (material.dissolve < 0.9995 && rz_dissolve_threshold(in.restPos) > material.dissolve) { discard; }
+  if (rz_dissolve_on(material.dissolve) && rz_dissolve_gap(in.restPos, material.dissolve) > 0.0) { discard; }
   if (rz_xray_cut(in.position, material.materialId)) { discard; }
   var out: PrepassOut;
   out.color = vec4f(0.0);

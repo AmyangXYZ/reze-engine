@@ -254,7 +254,7 @@ test("every pass that draws the body honours the dissolve", () => {
     const src = readFileSync(new URL(`../src/shaders/passes/${name}.ts`, import.meta.url), "utf8")
     assert.match(
       src,
-      /material\.dissolve < 0\.9995 && rz_dissolve_threshold\(in(put)?\.restPos\) > material\.dissolve/,
+      /rz_dissolve_on\(material\.dissolve\) && rz_dissolve_gap\(in(put)?\.restPos, material\.dissolve\) > 0\.0/,
       `${name} must run the same dissolve test`,
     )
     assert.match(src, /\.restPos = position;/, `${name} must carry the bind-pose attribute`)
@@ -262,8 +262,8 @@ test("every pass that draws the body honours the dissolve", () => {
   }
   // And the colour pass, which reaches it through the graph prologue.
   const slots = readFileSync(new URL("../src/graph/slots.ts", import.meta.url), "utf8")
-  assert.match(slots, /if \(rz_t > material\.dissolve\) \{ discard; \}/)
-  assert.match(slots, /let rz_t = rz_dissolve_threshold\(input\.restPos\);/)
+  assert.match(slots, /if \(rz_gap > 0\.0\) \{ discard; \}/)
+  assert.match(slots, /let rz_gap = rz_dissolve_gap\(input\.restPos, material\.dissolve\);/)
   const common = readFileSync(new URL("../src/shaders/materials/common.ts", import.meta.url), "utf8")
   assert.match(common, /output\.restPos = position;/)
   assert.doesNotMatch(common, /faceT/)

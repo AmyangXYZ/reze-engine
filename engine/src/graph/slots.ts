@@ -115,9 +115,17 @@ function prelude(renderClass: RenderClass, alphaMode: AlphaMode, blend: StyleBle
       ? ""
       : `
   if (material.normalStrength > 0.0) {
-    let rz_nm = textureSample(materialNormalTexture, diffuseSampler, input.uv * material.normalScale).rgb;
+    // Turned, tiled and slid about the UVs' centre. The tilt is laid along
+    // these same UVs (the frame comes from their derivatives), so a turned
+    // map tilts the surface the way its picture now runs.
+    let rz_nc = cos(material.normalRotate);
+    let rz_ns = sin(material.normalRotate);
+    let rz_nq = input.uv - vec2f(0.5);
+    let rz_nuv = vec2f(rz_nq.x * rz_nc - rz_nq.y * rz_ns, rz_nq.x * rz_ns + rz_nq.y * rz_nc) * material.normalScale
+      + vec2f(0.5) + material.normalOffset;
+    let rz_nm = textureSample(materialNormalTexture, diffuseSampler, rz_nuv).rgb;
     let rz_g = select(rz_nm.g, 1.0 - rz_nm.g, material.normalFlip > 0.5);
-    n = node_normal_map(vec3f(rz_nm.r, rz_g, rz_nm.b), material.normalStrength, n, input.worldPos, input.uv);
+    n = node_normal_map(vec3f(rz_nm.r, rz_g, rz_nm.b), material.normalStrength, n, input.worldPos, rz_nuv);
   }`
   return `@fragment fn fs(input: VertexOutput) -> FSOut {
 ${PLAIN_SAMPLE}  // The see-through window (#xray): her clothes are not drawn inside it.
@@ -140,21 +148,21 @@ ${discard}
   // are the ones about to go, and lighting them is what makes the boundary read
   // as burning away rather than as a stencil moving over her.
   var rz_burn = 0.0;
-  if (material.dissolve < 0.9995) {
+  if (rz_dissolve_on(material.dissolve)) {
     // PER FRAGMENT, from the bind-pose position: the pieces are the noise's,
     // grit inside clumps, never the mesh's triangles, so a large face comes
     // apart as finely as a small one. The prepass, the shadow map and the
     // outline hull run the same function on the same interpolated input, so
     // every pass agrees about which flakes are gone.
-    let rz_t = rz_dissolve_threshold(input.restPos);
-    if (rz_t > material.dissolve) { discard; }
+    let rz_gap = rz_dissolve_gap(input.restPos, material.dissolve);
+    if (rz_gap > 0.0) { discard; }
     // Put OUT as the last of her goes. Near zero the front is wider than what
     // is left of the surface, so every surviving fragment sits inside it and
     // the final scraps are pure glow — a body that ends as a handful of white
     // specks rather than as a body. The taper costs nothing while she is mostly
     // there, because it is already 1 by a fifth of the way in.
-    rz_burn = smoothstep(material.dissolve - RZ_DISSOLVE_EDGE, material.dissolve, rz_t)
-            * smoothstep(0.0, 0.22, material.dissolve);
+    rz_burn = smoothstep(-RZ_DISSOLVE_EDGE, 0.0, rz_gap)
+            * smoothstep(0.0, 0.22, rz_dissolve_left(material.dissolve));
   }
 
   var n = safe_normal(input.normal);

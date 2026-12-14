@@ -1139,6 +1139,14 @@ interface ModelInstance {
   /** What each material buffer was last written, so a frame that changes
    *  nothing writes nothing. */
   dissolveWritten: number[]
+  /** She comes apart in patches (an effect's DISSOLVE_PATCHES), not speckle:
+   *  written to the materials as 2 added to what is left. */
+  dissolvePatches: boolean
+  /** She goes by a sweep (an effect's DISSOLVE_SWEEP): 0 none, 1..6 which
+   *  side goes first: top, bottom, her left, her right, front, back. */
+  dissolveSweep: number
+  /** Her bind-pose box, for placing a sweep's front; measured when first asked. */
+  restBounds: { min: [number, number, number]; max: [number, number, number] } | null
   /** The outline hulls' own uniforms, for the materials that have them.
    *
    *  A SEPARATE LIST because they are a separate buffer: the hull pass binds 32
@@ -2253,6 +2261,60 @@ function toHalf(v: number): number {
 /** How opaque hair is over the eyes in the see-through pass until a model is
  *  given its own (Engine.setModelHairOverEyes). */
 export const HAIR_OVER_EYES_DEFAULT = 0.25
+
+/**
+ * An effect's source without the named functions, nor the helpers only they
+ * call: what one module is given of a file that also feeds another (see "One
+ * file, both kinds" in compileEffect). Every dropped line is left as an empty
+ * one, so a compile error still names the author's line.
+ */
+export function dropEffectFunctions(wgsl: string, roots: string[]): string {
+  // Top-level functions, by brace matching past comments.
+  const fns: { name: string; start: number; end: number; body: string }[] = []
+  const head = /(?:^|\n)[ \t]*(?:@[\w()., ]+\s+)*fn\s+([A-Za-z_]\w*)\s*\(/g
+  let m: RegExpExecArray | null
+  while ((m = head.exec(wgsl))) {
+    const start = m.index + (wgsl[m.index] === "\n" ? 1 : 0)
+    let i = wgsl.indexOf("{", head.lastIndex)
+    if (i < 0) break
+    let depth = 0
+    for (; i < wgsl.length; i++) {
+      const c = wgsl[i]
+      if (c === "/" && wgsl[i + 1] === "/") {
+        const nl = wgsl.indexOf("\n", i)
+        i = nl < 0 ? wgsl.length : nl
+      } else if (c === "/" && wgsl[i + 1] === "*") {
+        const close = wgsl.indexOf("*/", i)
+        i = close < 0 ? wgsl.length : close + 1
+      } else if (c === "{") depth++
+      else if (c === "}" && --depth === 0) break
+    }
+    const end = Math.min(i + 1, wgsl.length)
+    fns.push({ name: m[1], start, end, body: wgsl.slice(start, end) })
+    head.lastIndex = end
+  }
+  const byName = new Map(fns.map((f) => [f.name, f]))
+  const reach = (from: string[]) => {
+    const seen = new Set<string>()
+    const todo = from.filter((n) => byName.has(n))
+    while (todo.length) {
+      const n = todo.pop() as string
+      if (seen.has(n)) continue
+      seen.add(n)
+      for (const id of byName.get(n)!.body.match(/[A-Za-z_]\w*/g) ?? []) if (byName.has(id) && !seen.has(id)) todo.push(id)
+    }
+    return seen
+  }
+  // Out: what the roots reach. Back in: whatever anything else reaches.
+  const out = reach(roots)
+  const kept = reach(fns.filter((f) => !out.has(f.name)).map((f) => f.name))
+  let text = wgsl
+  for (const f of [...fns].reverse()) {
+    if (!out.has(f.name) || kept.has(f.name)) continue
+    text = text.slice(0, f.start) + f.body.replace(/[^\n]/g, "") + text.slice(f.end)
+  }
+  return text
+}
 
 export class Engine {
   private static instance: Engine | null = null
@@ -4256,8 +4318,8 @@ export class Engine {
     // colour: a toon look paints its texture's colour straight. The diffuse is
     // 1, so a look that multiplies the two sees 0.67 as well. MMD's usual
     // ambient and a soft specular; whole, no normal map.
-    const mat = new Float32Array(20)
-    mat.set([1, 1, 1, 1, 0.5, 0.5, 0.5, 20, 0.2, 0.2, 0.2, 0, -1, 0, 0, 1, 0, 0, 1, 0])
+    const mat = new Float32Array(24)
+    mat.set([1, 1, 1, 1, 0.5, 0.5, 0.5, 20, 0.2, 0.2, 0.2, 0, -1, 0, 0, 1, 0, 0, 1, 1, 0, 0, 0, 0])
     const material = buffer("preview material", mat, GPUBufferUsage.UNIFORM)
     const base = device.createTexture({
       label: "preview base colour (0.67 grey)",
@@ -6380,24 +6442,20 @@ fn neutral(color: vec3f) -> vec3f {
       ].filter(Boolean)
       return { ok: false, diagnostics: [`a particle effect also needs ${missing.join(" and ")}`], mounts: noMounts, params: [], duration: 0, readsCast: false }
     }
-    // One file, one kind — for now.
+    // One file, both kinds.
     //
-    // The two kinds compile into different modules: field functions belong to the
-    // composite pass, particle functions to the particle pair. A file holding both
-    // would have to be spliced into both, and each module would then need the
-    // OTHER's scaffolding (the Particle struct in the composite; the composite's
-    // uniforms in the particle stages) for the dead half to compile — several
-    // declarations that exist only so unused code type-checks, and a handful of
-    // accessors that would silently return zero on the wrong side. Splitting into
-    // two effects costs the author nothing once a scene can hold a list, and this
-    // says so plainly instead of failing with "unresolved type Particle" from a
-    // pass they did not know they were compiling into.
-    if ((wantsParticles || wantsTrails) && (hasBackground || hasForeground)) {
-      return { ok: false, diagnostics: [
-          "an effect declares field mounts (background/foreground) or particles, not both — " +
-            "split them into two effects",
-        ], mounts: noMounts, params: [], duration: 0, readsCast: false }
-    }
+    // The two compile into different modules: field functions belong to the
+    // composite pass (and the grid's and the lights'), particle functions to
+    // the particle pair, and neither module has the other's scaffolding (the
+    // Particle struct on one side, the composite's accessors on the other). So
+    // a file holding both is handed to each module WITHOUT the other's
+    // functions, and without the helpers only those call. What both call is
+    // in both. A file of one kind is passed whole, as it always was.
+    const both = (wantsParticles || wantsTrails) && (hasBackground || hasForeground)
+    const fieldWgsl = both
+      ? dropEffectFunctions(wgsl, ["particleInit", "particleStep", "particleShade", "particleCover", "particleCount", "particleOrient", "trailWidth", "trailShade"])
+      : wgsl
+    const poolWgsl = both ? dropEffectFunctions(wgsl, ["background", "foreground", "gridStep", "historyStep", "lightEmit"]) : wgsl
     // lightEmit counts as a mount on its own: a pure lighting rig draws nothing
     // and is still an effect — it is how a scene gets stage lights without also
     // getting geometry it did not ask for.
@@ -6583,7 +6641,7 @@ fn neutral(color: vec3f) -> vec3f {
     }
     const fieldEffect =
       hasBackground || hasForeground
-        ? { wgsl, paramsDecl, hasBackground, hasForeground, gridSize, alias, trailCount: anchors.filter((a) => a.trail).length, filter, additiveLayer: d.additiveLayer, history: keepsHistory }
+        ? { wgsl: fieldWgsl, paramsDecl, hasBackground, hasForeground, gridSize, alias, trailCount: anchors.filter((a) => a.trail).length, filter, additiveLayer: d.additiveLayer, history: keepsHistory }
         : null
     // No composite is built here. One used to be — a module and two pipelines
     // per effect, then dropped: the composite is static (no user code reaches
@@ -6600,7 +6658,7 @@ fn neutral(color: vec3f) -> vec3f {
     let historyPipeline: GPURenderPipeline | null = null
     if (fieldEffect) {
       const fieldSource = buildFieldShader({ ...fieldEffect, ids: mrtIdsEnabled() })
-      const userLineOffset = fieldSource.slice(0, fieldSource.indexOf(wgsl)).split("\n").length - 1
+      const userLineOffset = fieldSource.slice(0, fieldSource.indexOf(fieldWgsl)).split("\n").length - 1
       this.device.pushErrorScope("validation")
       const fieldModule = this.cachedShaderModule(fieldSource, "field shader (effect)")
       const fieldScope = this.device.popErrorScope()
@@ -6723,12 +6781,12 @@ fn neutral(color: vec3f) -> vec3f {
     // bend a foot left there — so the textures have to exist before their bind
     // groups are built. Nothing reads them back, so the grid depends on neither.
     if (gridEntryPoint(wgsl)) {
-      const built = await this.buildSim(wgsl, d, anchors, alias, paramsFor)
+      const built = await this.buildSim(fieldWgsl, d, anchors, alias, paramsFor)
       if (!built.ok) return abandon(built.diagnostics)
       grid = built.state
     }
     if (wantsParticles) {
-      const built = await this.buildParticles(wgsl, d, anchors, alias, paramsFor, grid, textures)
+      const built = await this.buildParticles(poolWgsl, d, anchors, alias, paramsFor, grid, textures)
       if (!built.ok) return abandon(built.diagnostics)
       particles = built.state
     }
@@ -6739,7 +6797,7 @@ fn neutral(color: vec3f) -> vec3f {
       if (trailSlots === 0) {
         return abandon(["a ribbon effect needs at least one #anchor <bone> trail"])
       }
-      const built = await this.buildTrails(wgsl, d, anchors, alias, paramsFor, grid)
+      const built = await this.buildTrails(poolWgsl, d, anchors, alias, paramsFor, grid)
       if (!built.ok) return abandon(built.diagnostics)
       trails = built.state
     }
@@ -6762,7 +6820,7 @@ fn neutral(color: vec3f) -> vec3f {
       ])
     }
     if (declaredLights > 0) {
-      const built = await this.buildLightEmit(wgsl, declaredLights, alias, anchors, paramsFor)
+      const built = await this.buildLightEmit(fieldWgsl, declaredLights, alias, anchors, paramsFor)
       if (!built.ok) return abandon(built.diagnostics)
       lights = built.state
     }
@@ -15638,15 +15696,26 @@ fn neutral(color: vec3f) -> vec3f {
    * `strength` scales the tilt as the normal_map node's does (1 as painted, 0
    * off). `flipGreen` reads a map painted for the other handedness (DirectX
    * against OpenGL). `scale` repeats it across the material's UVs: 1 lays it as
-   * painted, more tiles it as a detail map (a weave, a grain), and the tilt
-   * keeps the UVs' own directions either way. The source is taken as data,
+   * painted, more tiles it as a detail map (a weave, a grain); `scaleY` tiles
+   * it differently down than across (absent, it is `scale` both ways).
+   * `offsetX`/`offsetY` slide it, in UV units, and `rotate` turns it, in
+   * degrees, about the UVs' centre: a slanted grain made to run level. The
+   * tilt follows the map however it is laid. The source is taken as data,
    * never colour, and gets mips.
    */
   setMaterialNormalMap(
     modelName: string,
     materialName: string,
     image: GroupImageSource | null | undefined,
-    options: { strength?: number; flipGreen?: boolean; scale?: number } = {},
+    options: {
+      strength?: number
+      flipGreen?: boolean
+      scale?: number
+      scaleY?: number
+      offsetX?: number
+      offsetY?: number
+      rotate?: number
+    } = {},
   ): boolean {
     const inst = this.modelInstances.get(modelName)
     if (!inst) return false
@@ -15681,14 +15750,22 @@ fn neutral(color: vec3f) -> vec3f {
     }
     const has = inst.materialNormals.has(materialName)
     const scale = options.scale !== undefined && options.scale > 0 ? options.scale : 1
-    const dials = new Float32Array([has ? Math.max(options.strength ?? 1, 0) : 0, options.flipGreen ? 1 : 0, scale])
+    const scaleY = options.scaleY !== undefined && options.scaleY > 0 ? options.scaleY : scale
+    const finite = (n: number | undefined) => (n !== undefined && Number.isFinite(n) ? n : 0)
+    const dials = new Float32Array([
+      has ? Math.max(options.strength ?? 1, 0) : 0,
+      options.flipGreen ? 1 : 0,
+      scale,
+      scaleY,
+      finite(options.offsetX),
+      finite(options.offsetY),
+      (finite(options.rotate) * Math.PI) / 180,
+    ])
     this.device.queue.writeBuffer(inst.materialUniformBuffers[index], 64, dials)
     // The morph path rebuilds the block from its base copy (see writeDissolve).
     for (const t of inst.materialMorphTargets ?? []) {
       if (t.materialName !== materialName) continue
-      t.base[16] = dials[0]
-      t.base[17] = dials[1]
-      t.base[18] = dials[2]
+      t.base.set(dials, 16)
       t.last[16] = Number.NaN
     }
     return true
@@ -17422,6 +17499,9 @@ fn neutral(color: vec3f) -> vec3f {
       materialNames: [],
       materialDissolve: new Map(),
       dissolveWritten: [],
+      dissolvePatches: false,
+      dissolveSweep: 0,
+      restBounds: null,
       outlineUniformBuffers: [],
       outlineByMaterial: new Map(),
       cullModelIndex: 0,
@@ -18228,7 +18308,7 @@ fn neutral(color: vec3f) -> vec3f {
     materialId: number,
     objectId: number,
   ): Float32Array {
-    const data = new Float32Array(20)
+    const data = new Float32Array(24)
     data[0] = mat.diffuse[0]
     data[1] = mat.diffuse[1]
     data[2] = mat.diffuse[2]
@@ -20506,12 +20586,15 @@ fn neutral(color: vec3f) -> vec3f {
    * whole reason this lives on the model rather than in an effect's uniform: the
    * material pass runs long before any effect, and only the engine sees both.
    */
-  setModelDissolve(modelName: string, value: number): boolean {
+  setModelDissolve(modelName: string, value: number, patches = false, sweep = 0): boolean {
     const inst = this.modelInstances.get(modelName)
     if (!inst) return false
     const v = Math.min(1, Math.max(0, value))
-    if (inst.dissolve === v) return true
+    const side = Math.min(6, Math.max(0, Math.round(sweep)))
+    if (inst.dissolve === v && inst.dissolvePatches === patches && inst.dissolveSweep === side) return true
     inst.dissolve = v
+    inst.dissolvePatches = patches
+    inst.dissolveSweep = side
     this.writeDissolve(inst)
     return true
   }
@@ -20556,12 +20639,56 @@ fn neutral(color: vec3f) -> vec3f {
    * bytes of edge data, so they are a different buffer at a different offset —
    * missing them left a dissolved character standing in her own outline.
    */
+  /**
+   * One material's dissolve as the shaders read it (rz_dissolve_gap): how much
+   * is left for speckle, 2 more for patches, and for a sweep the place its
+   * front stands along her axis. Whole is plain 1 whichever way she goes.
+   */
+  private encodeDissolve(inst: ModelInstance, left: number): number {
+    if (left >= 0.9995) return 1
+    if (inst.dissolveSweep > 0) {
+      if (!inst.restBounds) {
+        // Where nearly all of her is, not her outermost vertex: models park
+        // spare geometry far from the body (a hidden expression, a prop under
+        // the floor), and a front that starts out there spends the first part
+        // of its time crossing nothing. So the 1st and 99th percentile of a
+        // sample of her vertices, along each axis.
+        const v = inst.model.getVertices()
+        const count = Math.floor(v.length / 8)
+        const step = Math.max(1, Math.floor(count / 6000))
+        const min: [number, number, number] = [0, 0, 0]
+        const max: [number, number, number] = [0, 0, 0]
+        for (let a = 0; a < 3 && count > 0; a++) {
+          const along: number[] = []
+          for (let i = 0; i < count; i += step) along.push(v[i * 8 + a])
+          along.sort((p, q) => p - q)
+          min[a] = along[Math.floor((along.length - 1) * 0.01)]
+          max[a] = along[Math.ceil((along.length - 1) * 0.99)]
+        }
+        inst.restBounds = { min, max }
+      }
+      // The axis each side goes along, as rz_dissolve_sweep_axis has it.
+      const k = inst.dissolveSweep
+      const axis = k <= 2 ? 1 : k <= 4 ? 0 : 2
+      const sign = k === 1 || k === 3 || k === 6 ? 1 : -1
+      const lo = sign > 0 ? inst.restBounds.min[axis] : -inst.restBounds.max[axis]
+      const hi = sign > 0 ? inst.restBounds.max[axis] : -inst.restBounds.min[axis]
+      // The front runs from past her far end to past her near one, by the
+      // tear's reach (RZ_SWEEP_TEAR and the finer terms), so she starts whole
+      // and ends gone with nothing left standing at either end.
+      const pad = 3.9
+      const front = lo - pad + left * (hi - lo + 2 * pad)
+      return 1000 * k + 500 + Math.max(-400, Math.min(400, front))
+    }
+    return left + (inst.dissolvePatches ? 2 : 0)
+  }
+
   private writeDissolve(inst: ModelInstance): void {
     const one = new Float32Array(1)
     let moved = false
     for (let i = 0; i < inst.materialNames.length; i++) {
       const name = inst.materialNames[i]
-      const v = Math.min(inst.dissolve, inst.materialDissolve.get(name) ?? 1)
+      const v = this.encodeDissolve(inst, Math.min(inst.dissolve, inst.materialDissolve.get(name) ?? 1))
       if (inst.dissolveWritten[i] === v) continue
       inst.dissolveWritten[i] = v
       moved = true
@@ -20577,7 +20704,7 @@ fn neutral(color: vec3f) -> vec3f {
     // comparison genuinely re-uploads rather than deciding nothing moved.
     if (moved && inst.materialMorphTargets) {
       for (const t of inst.materialMorphTargets) {
-        t.base[15] = Math.min(inst.dissolve, inst.materialDissolve.get(t.materialName) ?? 1)
+        t.base[15] = this.encodeDissolve(inst, Math.min(inst.dissolve, inst.materialDissolve.get(t.materialName) ?? 1))
         t.last[15] = Number.NaN
       }
     }
@@ -20932,6 +21059,10 @@ fn neutral(color: vec3f) -> vec3f {
       const slot = fx.paramLayout.get(name)
       if (slot) t[key] = Math.max(0, fx.paramsData[slot.offset])
     }
+    // The side a sweep starts from, as a dial: an enum's choices in the order
+    // top, bottom, left, right, front, back.
+    const side = fx.paramLayout.get("DISSOLVE_SWEEP")
+    if (side) t.sweep = Math.min(6, Math.max(1, Math.round(fx.paramsData[side.offset]) + 1))
     return t
   }
 
@@ -20955,11 +21086,16 @@ fn neutral(color: vec3f) -> vec3f {
   private evaluateDissolves(): void {
     const want = new Map<string, number>()
     const put = (name: string, v: number) => want.set(name, Math.min(want.get(name) ?? 1, v))
+    // Who comes apart in patches or by a sweep this frame: the subjects of an
+    // effect that asks.
+    const inPatches = new Set<string>()
+    const sweeps = new Map<string, number>()
     for (const [name, c] of this.dissolveCycles) put(name, sampleDissolveCycle(c, this.sceneClock))
     let transport: number | null = null
     for (const fx of this.effects) {
       if (!fx.dissolve) continue
-      const cycle = dissolveCycleOf(this.dissolveTimingsOf(fx, fx.dissolve))
+      const timings = this.dissolveTimingsOf(fx, fx.dissolve)
+      const cycle = dissolveCycleOf(timings)
       if (!cycle) continue
       let v: number
       if (fx.window && fx.window.length > 0) {
@@ -20970,11 +21106,15 @@ fn neutral(color: vec3f) -> vec3f {
         // own `time` does; a repeating cycle keeps the scene's clock.
         v = sampleDissolveCycle(cycle, cycle.once ? this.sceneClock - fx.epochScene : this.sceneClock)
       }
-      for (const subject of this.castSubjectNames(fx.subjects)) put(subject, v)
+      for (const subject of this.castSubjectNames(fx.subjects)) {
+        put(subject, v)
+        if (timings.patches) inPatches.add(subject)
+        if (timings.sweep) sweeps.set(subject, timings.sweep)
+      }
     }
     for (const name of this.dissolveTouched) if (!want.has(name)) this.setModelDissolve(name, 1)
     this.dissolveTouched = new Set(want.keys())
-    for (const [name, v] of want) this.setModelDissolve(name, v)
+    for (const [name, v] of want) this.setModelDissolve(name, v, inPatches.has(name), sweeps.get(name) ?? 0)
   }
 
   /** What setModelDissolve last set, or 1 for a model that has never dissolved. */

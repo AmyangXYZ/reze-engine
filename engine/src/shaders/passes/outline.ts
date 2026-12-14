@@ -288,7 +288,7 @@ ${sceneFsOutWgsl({ name: "FSOut", aux: "mask" })}
   // The same test the colour pass and the depth prepass run, against the same
   // bind-pose position — three passes, one rule, or they disagree about which
   // pieces are still there.
-  if (material.dissolve < 0.9995 && rz_dissolve_threshold(input.restPos) > material.dissolve) { discard; }
+  if (rz_dissolve_on(material.dissolve) && rz_dissolve_gap(input.restPos, material.dissolve) > 0.0) { discard; }
   // The see-through window cuts the lines of what it cuts, and keeps hers.
   if (rz_xray_cut(input.position, material.xray.x)) { discard; }
   let tex = textureSample(diffuseTexture, edgeSampler, input.uv);

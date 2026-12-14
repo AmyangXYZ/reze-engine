@@ -66,6 +66,6 @@ struct VSOut {
   // The dissolve, run as the colour pass runs it. A flake that is gone stops
   // casting: without this she leaves a whole shadow standing on the floor while
   // her body is in the air.
-  if (material.dissolve < 0.9995 && rz_dissolve_threshold(in.restPos) > material.dissolve) { discard; }
+  if (rz_dissolve_on(material.dissolve) && rz_dissolve_gap(in.restPos, material.dissolve) > 0.0) { discard; }
 }
 `

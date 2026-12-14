@@ -98,7 +98,7 @@ struct VSOut {
 @fragment fn fs(in: VSOut) -> @location(0) vec4f {
   let a = material.alpha * textureSample(diffuseTexture, diffuseSampler, in.uv).a;
   if (a < 0.5) { discard; }
-  if (material.dissolve < 0.9995 && rz_dissolve_threshold(in.restPos) > material.dissolve) { discard; }
+  if (rz_dissolve_on(material.dissolve) && rz_dissolve_gap(in.restPos, material.dissolve) > 0.0) { discard; }
   if (rz_xray_cut(in.position, material.materialId)) { discard; }
   let now = in.clipNow.xy / in.clipNow.w;
   let prev = in.clipPrev.xy / max(in.clipPrev.w, 1e-5);
