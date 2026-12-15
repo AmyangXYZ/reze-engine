@@ -130,13 +130,33 @@ export function activeWindow(windows: readonly EffectWindow[] | null, sceneTime:
   return window
 }
 
-/** The largest single step a scheduled simulation takes, in seconds. A hitch or
- *  a scrub forward advances it this far and no further, and restarts nothing. */
+/** The largest single step a scheduled simulation takes, in seconds: anything
+ *  longer is replayed in steps of SIM_REPLAY_STEP rather than taken at once. */
 export const SIM_MAX_STEP = 0.1
+
+/** How far back a restarted simulation is replayed, in seconds. A pool that
+ *  builds up (dust that takes seconds to reach the floor) has reached its look
+ *  well inside this; one that has not is a burst, which a replay plays
+ *  through the same way. */
+export const SIM_REPLAY = 12
+
+/** The step a replay is taken in: an export frame. */
+export const SIM_REPLAY_STEP = 1 / 30
 
 /** Where a scheduled effect's simulation stood last frame: the start of the
  *  window it was in, and its own time there. Both null outside every window. */
 export type SimClock = { start: number | null; time: number | null }
+
+/** One frame of a scheduled simulation. See advanceSim. */
+export type SimAdvance = {
+  /** Empty the pool and the grid first, and start them `replay` seconds back. */
+  reset: boolean
+  /** One step of this many seconds, after the replay. */
+  step: number
+  /** Seconds played through in SIM_REPLAY_STEP steps, ending at the clock. */
+  replay: number
+  clock: SimClock
+}
 
 /**
  * One frame of a scheduled effect's simulation: its particle pool and its grid.
@@ -144,28 +164,60 @@ export type SimClock = { start: number | null; time: number | null }
  * Those carry state from one frame to the next, so the window's clock alone
  * cannot place them. A burst scheduled at bar 33 has to start there from an
  * empty pool, and play the same way every time the scene reaches bar 33 —
- * in the editor, on a loop, and in an export.
+ * in the editor, on a loop, and in an export. And a frame the transport JUMPS
+ * to has to show what playing to it would have: dust that took five seconds
+ * to fall is there when the timeline is stepped back into its middle.
  *
- * - Entering a window RESTARTS it, from an empty pool and an unseeded grid.
- * - Time going back inside a window restarts it too: a scrub back or a loop
- *   wrapping, where what the pool holds is from later.
- * - Forward, it steps by exactly how far the transport moved, at most
- *   SIM_MAX_STEP. A paused transport steps it by zero, and an export steps it
- *   the same way on every render.
+ * - Entering a window RESTARTS it from an empty pool and an unseeded grid,
+ *   replayed from its start, at most SIM_REPLAY seconds back.
+ * - Time going back inside a window restarts it the same way: a scrub back or
+ *   a loop wrapping, where what the pool holds is from later.
+ * - Forward, it steps by exactly how far the transport moved. A move longer
+ *   than SIM_MAX_STEP (a scrub forward, a hitch) is replayed in steps; one
+ *   longer than SIM_REPLAY restarts it, as a jump back does.
+ * - A paused transport steps it by zero, and an export steps it the same way
+ *   on every render.
  * - Outside every window it does not step.
  */
 export function advanceSim(
   prev: SimClock,
   windows: readonly EffectWindow[] | null,
   sceneTime: number,
-): { reset: boolean; step: number; clock: SimClock } {
+): SimAdvance {
   const window = activeWindow(windows, sceneTime)
-  if (!window) return { reset: false, step: 0, clock: { start: null, time: null } }
+  if (!window) return { reset: false, step: 0, replay: 0, clock: { start: null, time: null } }
   const time = sceneTime - window.start
   const clock = { start: window.start, time }
-  if (prev.start !== window.start || prev.time === null || time < prev.time) return { reset: true, step: 0, clock }
-  return { reset: false, step: Math.min(SIM_MAX_STEP, time - prev.time), clock }
+  const gap = prev.time === null ? 0 : time - prev.time
+  if (prev.start !== window.start || prev.time === null || gap < 0 || gap > SIM_REPLAY)
+    return { reset: true, step: 0, replay: simReplay(time), clock }
+  if (gap > SIM_MAX_STEP) return { reset: false, step: 0, replay: gap, clock }
+  return { reset: false, step: gap, replay: 0, clock }
 }
+
+/** How far back a simulation restarted at this time of its window is replayed. */
+export function simReplay(time: number): number {
+  return Math.min(Math.max(time, 0), SIM_REPLAY)
+}
+
+/**
+ * The steps a replay is taken in: as many SIM_REPLAY_STEP steps as `span`
+ * holds, within a budget of slot-steps so a two-million-particle pool does
+ * not stall the frame it is scrubbed to. Over budget the steps lengthen to
+ * SIM_MAX_STEP, then the replay shortens and starts later.
+ *
+ * Returns where it starts, seconds before the clock, and the step count.
+ */
+export function replaySteps(span: number, slots: number, budget = SIM_REPLAY_WORK): { span: number; steps: number } {
+  if (!(span > 0)) return { span: 0, steps: 0 }
+  const most = Math.max(1, Math.min(SIM_REPLAY_PASSES, Math.floor(budget / Math.max(slots, 1))))
+  const steps = Math.min(most, Math.ceil(span / SIM_REPLAY_STEP - 1e-6))
+  return { span: Math.min(span, steps * SIM_MAX_STEP), steps }
+}
+
+/** The most passes one replay dispatches, and the slot-steps it may spend. */
+export const SIM_REPLAY_PASSES = Math.ceil(SIM_REPLAY / SIM_REPLAY_STEP)
+export const SIM_REPLAY_WORK = 3e7
 
 /**
  * A repeating dissolve, in seconds within one cycle.

@@ -32,6 +32,8 @@ import { AOV_PIXELS_WGSL, AOV_PIXEL_FIELDS, AOV_PIXEL_STRIDE, AOV_PROBE_HEAD, AO
 import { paramChanged, sampleParamTrack, type ParamKey, type ParamValue } from "./param-track"
 import {
   advanceSim,
+  replaySteps,
+  simReplay,
   DISSOLVE_PARAMS,
   dissolveConstants,
   dissolveCycleOf,
@@ -2089,6 +2091,9 @@ interface EffectInstance {
   simStep: number
   /** Empty the particle pool and the grid before this frame's step. */
   simReset: boolean
+  /** Seconds to play the pool and the grid through in small steps this frame,
+   *  ending at its clock: after a reset, from that far back; else from last frame. */
+  simReplay: number
   /** The cast its pool and grid were last stepped against — subject mask and
    *  count. A scheduled effect held still re-seeds when this moves. */
   seededCast: number
@@ -2700,6 +2705,8 @@ export class Engine {
   // more), and a culled blade is a degenerate quad the rasteriser drops.
   private static readonly MAX_PARTICLES = 2097152
   private particleFrame = 0
+  /** Each pool's and grid's replay uniforms. See stageSimUniforms. */
+  private simStaging = new WeakMap<object, GPUBuffer>()
   /**
    * The installed effect's persistent grid, or null when it declared none.
    *
@@ -6893,6 +6900,7 @@ fn neutral(color: vec3f) -> vec3f {
         sim: { start: null, time: null },
         simStep: 0,
         simReset: false,
+        simReplay: 0,
         seededCast: -1,
         paramsTouched: false,
         simNudge: false,
@@ -7683,11 +7691,11 @@ fn neutral(color: vec3f) -> vec3f {
       // a time outside every window. A dispatch at dt 0 would still run the
       // author's step, and not every step is a function of dt — so it runs
       // only when a dial moved, which is when the step's answer changed.
-      if (scheduled && !e.simReset && e.simStep === 0 && !e.simNudge) continue
+      if (scheduled && !e.simReset && e.simStep === 0 && e.simReplay === 0 && !e.simNudge) continue
       // Entering its window, or going back in it: the pool starts empty, and
-      // every slot spawns on this dispatch from the effect's own local time.
+      // every slot spawns from the effect's own local time — the time the
+      // replay starts from, so the frame shows the pool it would have reached.
       if (e.simReset) encoder.clearBuffer(p.buffer)
-      p.data[0] = this.sceneClock - e.epochScene
       // The SIMULATION runs at every weight, 0 included — only the draw stops.
       // A scheduled effect that froze while faded out would resume from the
       // state it left rather than the one it would have reached, so fading one
@@ -7696,33 +7704,37 @@ fn neutral(color: vec3f) -> vec3f {
       // Which characters this pool spawns off — rzSubjectCount() in particleInit
       // counts these, not the cast.
       p.data[5] = e.subjectMask
+      p.counts[2] = p.count
       // Clamped: a backgrounded tab returns with a delta of whole seconds, and an
       // unclamped step flings every particle out of the scene in one frame.
-      // A scheduled effect steps by the transport instead, clamped the same way
-      // in advanceSim, so a pause freezes it and an export steps it exactly.
-      p.data[1] = scheduled ? e.simStep : Math.min(0.1, Math.max(0, deltaTime))
-      p.counts[2] = p.count
-      p.counts[3] = this.particleFrame++
-      this.device.queue.writeBuffer(p.uniform, 0, p.data.buffer as ArrayBuffer)
+      // A scheduled effect steps by the transport instead, in advanceSim, so a
+      // pause freezes it and an export steps it exactly.
+      const passes = this.simPasses(e, p.count, scheduled ? e.simStep : Math.min(0.1, Math.max(0, deltaTime)), 2)
       if (p.points) this.writePoints(p.points)
       const bind = p.computeBinds[e.grid?.parity ?? 0]
-      if (p.live) {
-        // The frame's live count first, in a pass of its own: a buffer may
-        // not be written as storage and read as indirect arguments inside one
-        // pass, and a pass is the synchronization scope.
-        const count = encoder.beginComputePass({ label: "particle count" })
-        count.setPipeline(p.live.pipeline)
-        count.setBindGroup(0, p.live.binds[e.grid?.parity ?? 0])
-        count.dispatchWorkgroups(1)
-        count.end()
+      // One pass is the frame's own: its uniforms go up as they always did.
+      // More (a reset, a replay) each take theirs from a staging copy, since a
+      // queue write lands before the whole frame and every pass would read the last.
+      const staged = passes.length > 1 ? this.stageSimUniforms(p, p.data, passes, (d, i) => (new Uint32Array(d.buffer, d.byteOffset, 8)[3] = this.particleFrame + i)) : null
+      if (!staged) {
+        p.data[0] = passes[0][0]
+        p.data[1] = passes[0][1]
+        p.counts[3] = this.particleFrame
+        this.device.queue.writeBuffer(p.uniform, 0, p.data.buffer as ArrayBuffer)
       }
-      // A reset runs the pool TWICE: once to spawn every slot, once to step
-      // what spawned, at dt 0. A dispatch either inits a slot or steps it, and
-      // an effect that poses in its step (Pochita's bones, which its triangles
-      // are drawn from) has no pose after the init alone. Playing, the next
-      // frame's step supplied it; paused at a clip's start no next frame
-      // steps, and the pet stayed collapsed — invisible — until play.
-      for (let pass = e.simReset ? 2 : 1; pass > 0; pass--) {
+      this.particleFrame += passes.length
+      for (let i = 0; i < passes.length; i++) {
+        if (staged) encoder.copyBufferToBuffer(staged, i * 32, p.uniform, 0, 32)
+        if (p.live) {
+          // The live count first, in a pass of its own: a buffer may not be
+          // written as storage and read as indirect arguments inside one
+          // pass, and a pass is the synchronization scope.
+          const count = encoder.beginComputePass({ label: "particle count" })
+          count.setPipeline(p.live.pipeline)
+          count.setBindGroup(0, p.live.binds[e.grid?.parity ?? 0])
+          count.dispatchWorkgroups(1)
+          count.end()
+        }
         const cp = encoder.beginComputePass({ label: "particles" })
         cp.setPipeline(p.compute)
         cp.setBindGroup(0, bind)
@@ -7731,6 +7743,64 @@ fn neutral(color: vec3f) -> vec3f {
         cp.end()
       }
     }
+  }
+
+  /**
+   * This frame's passes for a pool or a grid, as (time, dt): the effect's own
+   * clock and the step each pass takes.
+   *
+   * A reset starts with `seed` passes at dt 0 from the time the replay starts:
+   * the particles take two, once to spawn every slot and once to step what
+   * spawned (an effect that poses in its step, Pochita's bones, has no pose
+   * after the init alone, and paused nothing else would step it); the grid
+   * takes one, its seeding frame. Then the replay's steps, ending at the clock.
+   * With neither, the one step this frame takes.
+   */
+  private simPasses(e: EffectInstance, slots: number, step: number, seed: number): [number, number][] {
+    const now = this.sceneClock - e.epochScene
+    const replay = e.window !== null ? replaySteps(e.simReplay, slots) : { span: 0, steps: 0 }
+    const from = now - replay.span
+    const passes: [number, number][] = []
+    if (e.simReset) for (let i = 0; i < seed; i++) passes.push([from, 0])
+    for (let k = 1; k <= replay.steps; k++) passes.push([from + (replay.span * k) / replay.steps, replay.span / replay.steps])
+    if (passes.length === 0) passes.push([now, step])
+    return passes
+  }
+
+  /**
+   * One 32-byte uniform block per pass, written to a staging buffer the passes
+   * copy theirs from. Each block is `data` with that pass's time and dt;
+   * `each` writes anything else a pass changes. Returns the staging buffer.
+   */
+  private stageSimUniforms(
+    owner: object,
+    data: Float32Array,
+    passes: [number, number][],
+    each: (block: Float32Array, i: number) => void,
+  ): GPUBuffer {
+    const size = passes.length * 32
+    let staging = this.simStaging.get(owner)
+    if (!staging || staging.size < size) {
+      staging?.destroy()
+      staging = this.device.createBuffer({ label: "sim replay uniforms", size: Math.max(size, 2048), usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST })
+      this.simStaging.set(owner, staging)
+    }
+    // Copied as BITS: a block holds u32s (a count, a frame) beside the floats,
+    // and a float copy is free to canonicalise one that reads as a NaN.
+    const all = new Float32Array(passes.length * 8)
+    const bits = new Uint32Array(all.buffer)
+    const src = new Uint32Array(data.buffer, data.byteOffset, 8)
+    for (let i = 0; i < passes.length; i++) {
+      bits.set(src, i * 8)
+      const block = all.subarray(i * 8, i * 8 + 8)
+      block[0] = passes[i][0]
+      block[1] = passes[i][1]
+      each(block, i)
+    }
+    // The last block is where the frame ends, and what the draw reads after.
+    src.set(bits.subarray(bits.length - 8))
+    this.device.queue.writeBuffer(staging, 0, all.buffer as ArrayBuffer)
+    return staging
   }
 
   /**
@@ -8529,42 +8599,51 @@ fn neutral(color: vec3f) -> vec3f {
    */
   private stepSim(encoder: GPUCommandEncoder, deltaTime: number): void {
     for (const e of this.effects) {
-    const grid = e.grid
-    if (!grid) continue
-    const scheduled = e.window !== null
-    // Held still like the particles, for the same reason.
-    if (scheduled && !e.simReset && e.simStep === 0 && !e.simNudge) continue
-    if (e.simReset) {
-      // Back to how install left it: both textures empty and frame 0 again,
-      // the frame an effect seeds its grid on.
-      for (const view of grid.read) {
-        encoder
-          .beginRenderPass({
-            label: "grid reset",
-            colorAttachments: [{ view, loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } }],
-          })
-          .end()
+      const grid = e.grid
+      if (!grid) continue
+      const scheduled = e.window !== null
+      // Held still like the particles, for the same reason.
+      if (scheduled && !e.simReset && e.simStep === 0 && e.simReplay === 0 && !e.simNudge) continue
+      if (e.simReset) {
+        // Back to how install left it: both textures empty and frame 0 again,
+        // the frame an effect seeds its grid on.
+        for (const view of grid.read) {
+          encoder
+            .beginRenderPass({
+              label: "grid reset",
+              colorAttachments: [{ view, loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } }],
+            })
+            .end()
+        }
+        grid.frame = 0
+        grid.parity = 0
       }
-      grid.frame = 0
-      grid.parity = 0
-    }
-    grid.data[0] = this.sceneClock - e.epochScene
-    // Clamped like the particle step: a backgrounded tab returns with a delta of
-    // whole seconds, and one unclamped step of an advection kernel throws the
-    // whole grid off its own edge.
-    grid.data[1] = scheduled ? e.simStep : Math.min(0.1, Math.max(0, deltaTime))
-    grid.data[2] = grid.size
-    grid.data[3] = grid.frame++
-    grid.data[4] = e.subjectMask
-    this.device.queue.writeBuffer(grid.uniform, 0, grid.data.buffer as ArrayBuffer)
-    const cp = encoder.beginComputePass({ label: "grid" })
-    cp.setPipeline(grid.pipeline)
-    cp.setBindGroup(0, grid.binds[grid.parity])
-    const groups = Math.ceil(grid.size / 8)
-    cp.dispatchWorkgroups(groups, groups)
-    cp.end()
-    // The freshly written texture is now the current one.
-    grid.parity = 1 - grid.parity
+      // Clamped like the particle step: a backgrounded tab returns with a delta of
+      // whole seconds, and one unclamped step of an advection kernel throws the
+      // whole grid off its own edge. A replay steps it at most SIM_MAX_STEP.
+      const passes = this.simPasses(e, grid.size * grid.size, scheduled ? e.simStep : Math.min(0.1, Math.max(0, deltaTime)), 1)
+      grid.data[2] = grid.size
+      grid.data[4] = e.subjectMask
+      const first = grid.frame
+      const staged = passes.length > 1 ? this.stageSimUniforms(grid, grid.data, passes, (d, i) => (d[3] = first + i)) : null
+      if (!staged) {
+        grid.data[0] = passes[0][0]
+        grid.data[1] = passes[0][1]
+        grid.data[3] = first
+        this.device.queue.writeBuffer(grid.uniform, 0, grid.data.buffer as ArrayBuffer)
+      }
+      grid.frame += passes.length
+      const groups = Math.ceil(grid.size / 8)
+      for (let i = 0; i < passes.length; i++) {
+        if (staged) encoder.copyBufferToBuffer(staged, i * 32, grid.uniform, 0, 32)
+        const cp = encoder.beginComputePass({ label: "grid" })
+        cp.setPipeline(grid.pipeline)
+        cp.setBindGroup(0, grid.binds[grid.parity])
+        cp.dispatchWorkgroups(groups, groups)
+        cp.end()
+        // The freshly written texture is now the current one.
+        grid.parity = 1 - grid.parity
+      }
     }
   }
 
@@ -9124,6 +9203,7 @@ fn neutral(color: vec3f) -> vec3f {
     const transport = this.transportTime()
     for (const fx of this.effects) {
       fx.simReset = false
+      fx.simReplay = 0
       fx.simNudge = fx.paramsTouched
       fx.paramsTouched = false
       const keyed = fx.influenceTrack ? sampleParamTrack(fx.influenceTrack, transport) : null
@@ -9141,6 +9221,7 @@ fn neutral(color: vec3f) -> vec3f {
       fx.sim = sim.clock
       fx.simStep = sim.step
       fx.simReset = sim.reset
+      fx.simReplay = sim.replay
       // A pool held still is seeded ONCE, against whoever was in the cast on
       // that frame. A scene opened paused at its first frame seeds before her
       // model has loaded, so an effect that spawns off the cast (chicks round
@@ -9148,8 +9229,11 @@ fn neutral(color: vec3f) -> vec3f {
       // ask. So the seed is taken again when the cast it read has changed. The
       // cast was written earlier this frame (updateCameraUniforms).
       const cast = fx.subjectMask * 16 + fx.subjectCount
-      if (sim.clock.start !== null && !fx.simReset && fx.simStep === 0 && cast !== fx.seededCast) fx.simReset = true
-      if (fx.simReset || fx.simStep > 0) fx.seededCast = cast
+      if (sim.clock.start !== null && !fx.simReset && fx.simStep === 0 && fx.simReplay === 0 && cast !== fx.seededCast) {
+        fx.simReset = true
+        fx.simReplay = simReplay(sim.clock.time ?? 0)
+      }
+      if (fx.simReset || fx.simStep > 0 || fx.simReplay > 0) fx.seededCast = cast
       // Its own clock, expressed the way the mounts read it. Every mount
       // derives time from the epoch against sceneClock, so this one write moves
       // the field, the particles, the ribbons, lightEmit and the grid together
