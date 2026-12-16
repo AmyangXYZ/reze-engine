@@ -1445,7 +1445,7 @@ fn _rzLampOne(i: u32, p: vec3f, n: vec3f, v: vec3f, roughness: f32) -> _RzLampPa
   let dist = length(d);
   let h = rzLightTube(i);
   if (dist >= pr.w + length(h)) { return out; }
-  if (dot(h, h) > 0.0) { return _rzTubeOne(i, p, n, v, roughness, pr.xyz, h, pr.w); }
+  if (RZ_LAMP_TUBES && dot(h, h) > 0.0) { return _rzTubeOne(i, p, n, v, roughness, pr.xyz, h, pr.w); }
   let toLight = d / max(dist, 1e-4);
   let ndlD = max(dot(_rzLampN, toLight), 0.0);
   let ndl = dot(n, toLight);
@@ -1455,8 +1455,15 @@ fn _rzLampOne(i: u32, p: vec3f, n: vec3f, v: vec3f, roughness: f32) -> _RzLampPa
   let window = 1.0 - t2 * t2;
   let bulb = rzLightNear(i);
   let falloff = window * window / max(dist * dist, bulb * bulb);
-  let cone = rzLightCone(i);
-  let aim = clamp((dot(-toLight, rzLightAim(i)) - cone.x) / max(cone.y - cone.x, 1e-4), 0.0, 1.0);
+  // A point light's cone saturates to 1, so a scene with no spots skips it.
+  var aim = 1.0;
+  if (RZ_LAMP_SPOTS) {
+    let cone = rzLightCone(i);
+    aim = clamp((dot(-toLight, rzLightAim(i)) - cone.x) / max(cone.y - cone.x, 1e-4), 0.0, 1.0);
+    // Outside a spot's cone everything below is scaled by zero: stop before the
+    // cookie is read and the highlight is worked out for nothing.
+    if (aim <= 0.0) { return out; }
+  }
   let c = rzLightColor(i) * rzLightCookie(i, toLight);
   if (ndlD > 0.0) { out.d = c * (ndlD * falloff * aim * aim); }
   if (ndl > 0.0) {
@@ -1516,7 +1523,7 @@ fn _rzAddLightOne(i: u32, p: vec3f, n: vec3f, v: vec3f, e: f32) -> _RzLampPair {
   // a tube is met at its nearest point here: a graph's Blinn-Phong glint has
   // no representative-point form
   let tube = rzLightTube(i);
-  let at = select(pr.xyz, _rzTubeNearest(p, pr.xyz, tube), dot(tube, tube) > 0.0);
+  let at = select(pr.xyz, _rzTubeNearest(p, pr.xyz, tube), RZ_LAMP_TUBES && dot(tube, tube) > 0.0);
   let d = at - p;
   let dist = length(d);
   if (dist >= pr.w) { return out; }
@@ -1528,8 +1535,15 @@ fn _rzAddLightOne(i: u32, p: vec3f, n: vec3f, v: vec3f, e: f32) -> _RzLampPair {
   let window = 1.0 - t2 * t2;
   let bulb = rzLightNear(i);
   let falloff = window * window / max(dist * dist, bulb * bulb);
-  let cone = rzLightCone(i);
-  let aim = clamp((dot(-toLight, rzLightAim(i)) - cone.x) / max(cone.y - cone.x, 1e-4), 0.0, 1.0);
+  // A point light's cone saturates to 1, so a scene with no spots skips it.
+  var aim = 1.0;
+  if (RZ_LAMP_SPOTS) {
+    let cone = rzLightCone(i);
+    aim = clamp((dot(-toLight, rzLightAim(i)) - cone.x) / max(cone.y - cone.x, 1e-4), 0.0, 1.0);
+    // Outside a spot's cone everything below is scaled by zero: stop before the
+    // cookie is read and the highlight is worked out for nothing.
+    if (aim <= 0.0) { return out; }
+  }
   let reach = rzLightColor(i) * rzLightCookie(i, toLight) * (falloff * aim * aim);
   out.d = reach * ndl;
   out.s = reach * pow(saturate(dot(n, safe_normal(toLight + v))), e) * rzLightSpecular(i);

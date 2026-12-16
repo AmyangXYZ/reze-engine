@@ -431,6 +431,10 @@ type GroupInstall = {
   /** Serialized (graph + renderClass + alphaMode) — lets applyStyleGroups skip recompiling
    *  an unchanged group. */
   signature: string
+  /** The lamp kinds its pipelines were built for (Engine.lampKindsKey). */
+  lampKey: string
+  /** What it was compiled with, so a lamp-kind rebuild compiles the same thing. */
+  compileOptions?: CompileOptions
 }
 
 type RaycastCallback = (
@@ -2160,6 +2164,10 @@ interface EffectInstance {
     views: [GPUTextureView, GPUTextureView] | null
     /** Empty it before the next step: just made, resized, or the effect was off. */
     fresh: boolean
+    /** Which of the two holds the kept frame. A step reads it and writes the
+     *  other, which becomes the kept one — a swap, where a copy back would move
+     *  the whole frame again. Read through fieldParity, as a grid's is. */
+    parity: number
   } | null
   trails: EffectTrails | null
 }
@@ -4573,7 +4581,7 @@ fn neutral(color: vec3f) -> vec3f {
       })
     } finally {
       p.read.unmap()
-      for (const item of batch) for (const t of item.images ?? []) t?.destroy()
+      for (const item of batch) for (const t of item.images ?? []) this.releaseGroupMap(t)
     }
   }
 
@@ -5126,6 +5134,177 @@ fn neutral(color: vec3f) -> vec3f {
 
   /** Rebound whenever the reflection target is recreated, alongside the
    *  ground's — the two read the same texture. */
+  /**
+   * The mirror pass's targets, held only while a reflection is on.
+   *
+   * Full frame size and four samples deep, so they are real memory: about
+   * 0.15 GB at 1080p and 0.6 GB at 4K, held by every scene before this,
+   * mirror or none. Made the first frame a reflection is wanted, remade when
+   * the frame size changes, and let go the frame it is no longer wanted. The
+   * ground binds stand-ins meanwhile (buildGroundBindGroup), which it never
+   * samples with its mirror off.
+   */
+  private ensureMirrorTargets(): void {
+    if (!this.device || !this.multisampleTexture) return
+    const w = this.canvas.width
+    const h = this.canvas.height
+    const want = this.reflectionActive
+    const have = this.mirrorColorMsTexture
+    if (want && have && have.width === w && have.height === h) return
+    if (!want && !have) return
+    this.releaseMirrorTargets()
+    if (want) this.createMirrorTargets(w, h)
+    // The ground and the mirror surface both bind the reflection resolve (or
+    // its stand-ins); rebind both, and re-record the bundles that hold them.
+    this.buildGroundBindGroup()
+    this.buildMirrorSurfaceBindGroup()
+    this.bundlesDirty = true
+  }
+
+  private releaseMirrorTargets(): void {
+    this.mirrorColorMsTexture?.destroy()
+    this.mirrorColorTexture?.destroy()
+    this.mirrorMaskMsTexture?.destroy()
+    this.mirrorMaskTexture?.destroy()
+    this.mirrorIdMsTexture?.destroy()
+    this.mirrorDepthTexture?.destroy()
+    this.mirrorColorMsTexture = null
+    this.mirrorColorTexture = null
+    this.mirrorColorView = null
+    this.mirrorMipViews = []
+    this.mirrorMaskMsTexture = null
+    this.mirrorMaskTexture = null
+    this.mirrorMaskView = null
+    this.mirrorMaskMipViews = []
+    this.mirrorIdMsTexture = null
+    this.mirrorDepthTexture = null
+    this.mirrorDepthReadView = null
+    this.mirrorPassDescriptor = null
+    this.mirrorBlurBindGroups = null
+    this.mirrorMaskBlurBindGroups = null
+    this.mirrorSurfaceBindGroup = null
+    this.reflectionDebugBindGroup = null
+  }
+
+  /**
+   * The floor mirror's targets — FULL resolution, the same attachment
+   * contract and sample count as the scene pass, which is what lets the
+   * mirror bundles reuse every scene pipeline unchanged. Half res was the
+   * first cut and read soft at mirror 1 (user call, 2026-08-16); the blur
+   * dial makes softness a CHOICE now, so the base target is sharp. Aux and
+   * id are along for pipeline compatibility and discarded; only the HDR
+   * colour resolves to something samplable.
+   */
+  private createMirrorTargets(w: number, h: number): void {
+    const mw = w
+    const mh = h
+    this.mirrorColorMsTexture = this.device.createTexture({
+      label: "mirror HDR (msaa)",
+      size: [mw, mh],
+      sampleCount: Engine.MULTISAMPLE_COUNT,
+      format: this.hdrFormat,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT,
+    })
+    // Mipped: the blur dial samples a higher level, and the chain below
+    // fills the levels with the bloom pyramid's own 13-tap downsample. Mip 0
+    // is the resolve target; the ground's view spans them all, and a blur of
+    // exactly zero reads only level 0, which is why an unfilled chain is
+    // safe for scenes that never touch the dial.
+    this.mirrorMipCount = Math.max(1, Math.min(6, Math.floor(Math.log2(Math.min(mw, mh))) - 2))
+    this.mirrorColorTexture = this.device.createTexture({
+      label: "mirror HDR resolve",
+      size: [mw, mh],
+      mipLevelCount: this.mirrorMipCount,
+      format: this.hdrFormat,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    })
+    this.mirrorColorView = this.mirrorColorTexture.createView()
+    this.mirrorMipViews = []
+    for (let i = 0; i < this.mirrorMipCount; i++) {
+      this.mirrorMipViews.push(this.mirrorColorTexture.createView({ baseMipLevel: i, mipLevelCount: 1 }))
+    }
+    this.mirrorBlurBindGroups = null
+    this.mirrorMaskMsTexture = this.device.createTexture({
+      label: "mirror aux (msaa)",
+      size: [mw, mh],
+      sampleCount: Engine.MULTISAMPLE_COUNT,
+      format: Engine.BLOOM_MASK_FORMAT,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT,
+    })
+    this.mirrorMaskTexture = this.device.createTexture({
+      label: "mirror aux resolve (coverage)",
+      size: [mw, mh],
+      mipLevelCount: this.mirrorMipCount,
+      format: Engine.BLOOM_MASK_FORMAT,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    })
+    this.mirrorMaskView = this.mirrorMaskTexture.createView()
+    this.mirrorMaskMipViews = []
+    for (let i = 0; i < this.mirrorMipCount; i++) {
+      this.mirrorMaskMipViews.push(this.mirrorMaskTexture.createView({ baseMipLevel: i, mipLevelCount: 1 }))
+    }
+    this.mirrorMaskBlurBindGroups = null
+    this.mirrorIdMsTexture = mrtIdsEnabled()
+      ? this.device.createTexture({
+          label: "mirror id (msaa, discarded)",
+          size: [mw, mh],
+          sampleCount: Engine.MULTISAMPLE_COUNT,
+          format: SCENE_ID_FORMAT,
+          usage: GPUTextureUsage.RENDER_ATTACHMENT,
+        })
+      : null
+    this.mirrorDepthTexture = this.device.createTexture({
+      label: "mirror depth",
+      size: [mw, mh],
+      sampleCount: Engine.MULTISAMPLE_COUNT,
+      format: this.depthFormat,
+      // TEXTURE_BINDING: the ground reads it back for depth-proportional
+      // blur — how far behind the mirror surface the reflection sits.
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    })
+    this.mirrorDepthReadView = this.mirrorDepthTexture.createView({ aspect: "depth-only" })
+    const mirrorColor: GPURenderPassColorAttachment = {
+      view: this.mirrorColorMsTexture.createView(),
+      resolveTarget: this.mirrorMipViews[0],
+      clearValue: { r: 0, g: 0, b: 0, a: 0 },
+      loadOp: "clear",
+      storeOp: "discard",
+    }
+    const mirrorMask: GPURenderPassColorAttachment = {
+      view: this.mirrorMaskMsTexture.createView(),
+      // RESOLVED now rather than discarded: .g is the reflection's coverage.
+      // Mip 0 of the chain, not the whole-chain view: a resolve target is a
+      // single level.
+      resolveTarget: this.mirrorMaskMipViews[0],
+      clearValue: { r: 0, g: 0, b: 0, a: 0 },
+      loadOp: "clear",
+      storeOp: "discard",
+    }
+    const mirrorId: GPURenderPassColorAttachment | null = this.mirrorIdMsTexture
+      ? {
+          view: this.mirrorIdMsTexture.createView(),
+          clearValue: { r: 0, g: 0, b: 0, a: 0 },
+          loadOp: "clear",
+          storeOp: "discard",
+        }
+      : null
+    this.mirrorPassDescriptor = {
+      label: "mirror pass",
+      colorAttachments: mirrorId ? [mirrorColor, mirrorMask, mirrorId] : [mirrorColor, mirrorMask],
+      depthStencilAttachment: {
+        view: this.mirrorDepthTexture.createView(),
+        depthClearValue: this.depthClear,
+        depthLoadOp: "clear",
+        // Stored, not discarded: the ground's blur reads it. Stencil stays
+        // discarded — nothing reads stencil back.
+        depthStoreOp: "store",
+        stencilClearValue: 0,
+        stencilLoadOp: "clear",
+        stencilStoreOp: "discard",
+      },
+    }
+  }
+
   private buildMirrorSurfaceBindGroup(): void {
     if (!this.mirrorSurfaceBindGroupLayout || !this.mirrorSurfaceMatBuffer) return
     if (!this.mirrorColorView || !this.mirrorMaskView) return
@@ -5868,7 +6047,10 @@ fn neutral(color: vec3f) -> vec3f {
     // not overlapped on purpose: the second chain overwrites the first's scratch,
     // and the only thing that has to survive is the resolved distance, which is
     // each variant's own texture.
-    for (const v of this.castDistanceVariants) {
+    this.castDistanceVariants.forEach((v, i) => {
+      // Only a field someone reads this frame: an effect at weight 0 draws
+      // nothing, and its field is flooded again on the frame it next does.
+      if (!this.effects.some((e) => e.readsCastDistance && e.distVariant === i && this.effectWorks(e))) return
       const seed = encoder.beginRenderPass({
         label: "cast distance (seed)",
         colorAttachments: [
@@ -5900,19 +6082,47 @@ fn neutral(color: vec3f) -> vec3f {
       resolve.setBindGroup(0, v.resolveBind)
       resolve.draw(3)
       resolve.end()
-    }
+    })
   }
 
   private createFieldTargets(): void {
     if (!this.device || this.fieldFullW === 0) return
     // Same swap chain, same invalidation.
     this.createCastDistanceTargets()
+    this.ensureFieldPairs(true)
+    this.ensureFilterPage()
+  }
+
+  /**
+   * The field pairs, each held only while an installed effect draws into it.
+   *
+   * A full-res rgba16f pair is 33 MB at 1080p and 133 MB at 4K, and most
+   * scenes draw nothing into it (an effect lands there only by #fullres or as
+   * a filter). An unused pair is never drawn or read: the composite takes the
+   * 1x1 fallback for it (fieldLayerView) and renderFieldPass skips it. Called
+   * at every resize (`remake`) and from setEffects.
+   */
+  private ensureFieldPairs(remake = false): void {
+    if (!this.device || this.fieldFullW === 0) return
     for (let i = 0; i < Engine.FIELD_SCALES.length; i++) {
       const scale = Engine.FIELD_SCALES[i]
       const w = Math.max(1, Math.ceil(this.fieldFullW / scale))
       const h = Math.max(1, Math.ceil(this.fieldFullH / scale))
+      const wanted = this.effects.some((e) => e.fieldPipeline && e.fieldLayer === i)
+      const held = this.fieldBgTextures[i]
+      if (!remake && wanted === !!held && (!held || (held.width === w && held.height === h))) continue
       this.fieldBgTextures[i]?.destroy()
       this.fieldFgTextures[i]?.destroy()
+      this.fieldBgTextures[i] = null
+      this.fieldFgTextures[i] = null
+      this.fieldBgViews[i] = null
+      this.fieldFgViews[i] = null
+      this.device.queue.writeBuffer(
+        this.fieldUniformBuffers[i],
+        0,
+        new Float32Array([w, h, this.fieldFullW, this.fieldFullH]),
+      )
+      if (!wanted) continue
       this.fieldBgTextures[i] = this.device.createTexture({
         label: `field layer ${scale === 1 ? "full" : "half"} (background)`,
         size: [w, h],
@@ -5927,13 +6137,7 @@ fn neutral(color: vec3f) -> vec3f {
       })
       this.fieldBgViews[i] = this.fieldBgTextures[i]!.createView()
       this.fieldFgViews[i] = this.fieldFgTextures[i]!.createView()
-      this.device.queue.writeBuffer(
-        this.fieldUniformBuffers[i],
-        0,
-        new Float32Array([w, h, this.fieldFullW, this.fieldFullH]),
-      )
     }
-    this.ensureFilterPage()
   }
 
   /**
@@ -5971,6 +6175,26 @@ fn neutral(color: vec3f) -> vec3f {
 
   /** Filters drawn this frame — the predicate renderFieldPass runs them by,
    *  shared with the composite uniform that says the half pair was consumed. */
+  /**
+   * Which field pairs hold something this frame: one an effect at weight 0
+   * alone draws into is not cleared and stored as transparent, it is left out
+   * of the composite (fieldPairsOff). The full pair holds the plain full-res
+   * effects, and the filters' chain ends on it.
+   */
+  private fieldPairsDrawn(): { full: boolean; half: boolean } {
+    let full = false
+    let half = false
+    for (const e of this.effects) {
+      if (!e.fieldPipeline || !e.fieldBindGroups || e.weight <= 0) continue
+      if (e.filter || e.fieldLayer === 0) full = true
+      else if (e.fieldLayer === 1) half = true
+    }
+    return { full: full && this.fieldPairUsed(0), half: half && this.fieldPairUsed(1) }
+  }
+
+  /** viewU[5].w: half off + 2 × full off. */
+  private fieldPairsOff = 0
+
   private filtersDrawn(): number {
     if (!this.fieldPageBgView || !this.fieldPageFgView) return 0
     let n = 0
@@ -5980,6 +6204,12 @@ fn neutral(color: vec3f) -> vec3f {
 
   /** Which of a filter's eight bind groups: the page it reads (0 the plain
    *  pair, 1 the filter page), whether it absorbs the half pair, grid parity. */
+  /** Which of an effect's field groups is current: its grid's parity, or which
+   *  of its history pair holds the kept frame. */
+  private fieldParity(e: EffectInstance): number {
+    return e.grid?.parity ?? e.history?.parity ?? 0
+  }
+
   private static filterBindIndex(readPage: 0 | 1, absorbHalf: boolean, gridParity: number): number {
     return (readPage * 2 + (absorbHalf ? 1 : 0)) * 2 + gridParity
   }
@@ -6056,9 +6286,10 @@ fn neutral(color: vec3f) -> vec3f {
     const page: [GPUTextureView, GPUTextureView] = [this.fieldPageBgView ?? none, this.fieldPageFgView ?? none]
     const half: [GPUTextureView, GPUTextureView] = [this.fieldBgViews[1] ?? none, this.fieldFgViews[1] ?? none]
     for (const e of this.effects) {
-      // A kept frame rides the grid's binding; an effect has one or the other.
-      const kept = e.history?.views?.[0]
-      const grids = e.grid ? [e.grid.read[0], e.grid.read[1]] : kept ? [kept, kept] : [this.simFallbackView, this.simFallbackView]
+      // A kept frame rides the grid's binding, one group per parity like a
+      // grid's; an effect has one or the other.
+      const kept = e.history?.views
+      const grids = e.grid ? [e.grid.read[0], e.grid.read[1]] : kept ? [kept[0], kept[1]] : [this.simFallbackView, this.simFallbackView]
       if (!e.filter) {
         e.fieldBindGroups = grids.map((g) => build(e, g, [none, none, none, none]))
         continue
@@ -6934,7 +7165,7 @@ fn neutral(color: vec3f) -> vec3f {
         fieldBindGroups: null,
         particles,
         grid,
-        history: historyPipeline ? { pipeline: historyPipeline, textures: null, views: null, fresh: true } : null,
+        history: historyPipeline ? { pipeline: historyPipeline, textures: null, views: null, fresh: true, parity: 0 } : null,
         trails,
         lights,
     }
@@ -7007,6 +7238,7 @@ fn neutral(color: vec3f) -> vec3f {
       this.releaseGrid()
       this.releaseHistory()
       this.effects = []
+      this.updateLampKinds(this.docLampKinds)
       this.allocateLightSlots()
       this.anchorTable = EMPTY_ANCHOR_TABLE
       this.clearTrailHistory()
@@ -7088,6 +7320,8 @@ fn neutral(color: vec3f) -> vec3f {
     this.releaseGrid()
     this.releaseHistory()
     this.effects = instances
+    // An effect's lamps are any kind (updateLampKinds).
+    this.updateLampKinds(this.docLampKinds)
     // Turn the distance field on or off with the list that asked for it. Only
     // rebuilds when the answer CHANGES: the targets are half-res render
     // attachments and reallocating them per install would churn them for every
@@ -7131,10 +7365,10 @@ fn neutral(color: vec3f) -> vec3f {
     this.compositePipelineIdentity = compositeIdentity
     this.compositePipelineGamma = compositeGamma
 
-    // Nothing to promote any more: `#fullres` is per effect, read into
-    // fieldLayer when the instance is built, and both target pairs exist for
-    // the life of the surface. What used to be a scene-wide decision made here
-    // is now each effect's own.
+    // `#fullres` is per effect, read into fieldLayer when the instance is
+    // built; each pair is held while an effect draws into it. The rebind below
+    // points the composite and field groups at whatever this leaves.
+    this.ensureFieldPairs()
     this.ensureFilterPage()
     // EVERY shared buffer, not only the field and composite groups. The mounts
     // above were built across awaits, and audio, a score or lyrics landing in
@@ -7691,7 +7925,7 @@ fn neutral(color: vec3f) -> vec3f {
       // a time outside every window. A dispatch at dt 0 would still run the
       // author's step, and not every step is a function of dt — so it runs
       // only when a dial moved, which is when the step's answer changed.
-      if (scheduled && !e.simReset && e.simStep === 0 && e.simReplay === 0 && !e.simNudge) continue
+      if (this.simHeld(e)) continue
       // Entering its window, or going back in it: the pool starts empty, and
       // every slot spawns from the effect's own local time — the time the
       // replay starts from, so the frame shows the pool it would have reached.
@@ -8258,6 +8492,7 @@ fn neutral(color: vec3f) -> vec3f {
     // last filter lands where the composite looks. The half pair is read by
     // the first filter and consumed — viewU[5].w tells the composite so.
     const filters = drawn.filter((e) => e.filter)
+    const pairs = this.fieldPairsDrawn()
     const pageA: [GPUTextureView | null, GPUTextureView | null] = [this.fieldBgViews[0], this.fieldFgViews[0]]
     const pageB: [GPUTextureView | null, GPUTextureView | null] = [this.fieldPageBgView, this.fieldPageFgView]
     const canFilter = filters.length > 0 && !!pageB[0] && !!pageB[1]
@@ -8270,7 +8505,9 @@ fn neutral(color: vec3f) -> vec3f {
     for (let i = 0; i < Engine.FIELD_SCALES.length; i++) {
       const target: [GPUTextureView | null, GPUTextureView | null] =
         i === 0 ? plainFull : [this.fieldBgViews[i], this.fieldFgViews[i]]
-      if (!target[0] || !target[1] || !this.fieldPairUsed(i)) continue
+      // A pair nothing draws into this frame is skipped: the composite leaves
+      // it out (fieldPairsOff), so neither the clear nor the store is needed.
+      if (!target[0] || !target[1] || !(i === 0 ? pairs.full : pairs.half)) continue
       const pass = encoder.beginRenderPass({
         label: `field layer (${Engine.FIELD_SCALES[i] === 1 ? "full" : "half"})`,
         colorAttachments: attach(target),
@@ -8286,7 +8523,7 @@ fn neutral(color: vec3f) -> vec3f {
         pass.setPipeline(e.fieldPipeline!)
         // The grid this effect just wrote — after its parity flip, the one at
         // `parity`. Per effect, so two grids never read each other's frame.
-        pass.setBindGroup(0, e.fieldBindGroups![e.grid?.parity ?? 0])
+        pass.setBindGroup(0, e.fieldBindGroups![this.fieldParity(e)])
         pass.draw(3)
       }
       pass.end()
@@ -8302,7 +8539,7 @@ fn neutral(color: vec3f) -> vec3f {
       pass.setPipeline(e.fieldPipeline!)
       pass.setBindGroup(
         0,
-        e.fieldBindGroups![Engine.filterBindIndex(read === pageA ? 0 : 1, k === 0 && this.fieldPairUsed(1), e.grid?.parity ?? 0)],
+        e.fieldBindGroups![Engine.filterBindIndex(read === pageA ? 0 : 1, k === 0 && pairs.half, this.fieldParity(e))],
       )
       pass.draw(3)
       pass.end()
@@ -8536,15 +8773,12 @@ fn neutral(color: vec3f) -> vec3f {
           label,
           size: [w, h],
           format: "rgba16float",
-          usage:
-            GPUTextureUsage.RENDER_ATTACHMENT |
-            GPUTextureUsage.TEXTURE_BINDING |
-            GPUTextureUsage.COPY_SRC |
-            GPUTextureUsage.COPY_DST,
+          usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
         })
       hist.textures = [make("effect history"), make("effect history (step)")]
       hist.views = [hist.textures[0].createView(), hist.textures[1].createView()]
       hist.fresh = true
+      hist.parity = 0
     }
   }
 
@@ -8564,30 +8798,29 @@ fn neutral(color: vec3f) -> vec3f {
         hist.fresh = true
         continue
       }
+      const kept = hist.parity
       if (hist.fresh || e.simReset) {
         encoder
           .beginRenderPass({
             label: "history reset",
-            colorAttachments: [{ view: hist.views[0], loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } }],
+            colorAttachments: [{ view: hist.views[kept], loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } }],
           })
           .end()
         hist.fresh = false
       }
       const pass = encoder.beginRenderPass({
         label: "history step",
-        colorAttachments: [{ view: hist.views[1], loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } }],
+        colorAttachments: [{ view: hist.views[1 - kept], loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } }],
       })
       pass.setPipeline(hist.pipeline)
-      // Any of its groups will do: they differ in the layers a filter reads,
-      // which are not drawn yet and which a step has no business reading.
-      pass.setBindGroup(0, e.fieldBindGroups![0])
+      // The group that reads the kept frame. Among a filter's, any page will
+      // do: they differ in the layers it reads, which are not drawn yet and
+      // which a step has no business reading.
+      pass.setBindGroup(0, e.fieldBindGroups![e.filter ? Engine.filterBindIndex(0, false, kept) : kept])
       pass.draw(3)
       pass.end()
-      encoder.copyTextureToTexture(
-        { texture: hist.textures[1] },
-        { texture: hist.textures[0] },
-        [hist.textures[0].width, hist.textures[0].height],
-      )
+      // What it wrote is the kept frame now, for the draw below and the next step.
+      hist.parity = 1 - kept
     }
   }
 
@@ -8603,7 +8836,7 @@ fn neutral(color: vec3f) -> vec3f {
       if (!grid) continue
       const scheduled = e.window !== null
       // Held still like the particles, for the same reason.
-      if (scheduled && !e.simReset && e.simStep === 0 && e.simReplay === 0 && !e.simNudge) continue
+      if (this.simHeld(e)) continue
       if (e.simReset) {
         // Back to how install left it: both textures empty and frame 0 again,
         // the frame an effect seeds its grid on.
@@ -9198,6 +9431,92 @@ fn neutral(color: vec3f) -> vec3f {
    * manual path above work — evaluating it would fight the caller for the field
    * every frame.
    */
+  /**
+   * Whether an effect does any GPU work this frame: it draws (weight above 0),
+   * or a pool or grid of its steps. Read after evaluateEffectSchedules, which
+   * sets both. An effect that does none costs the frame nothing — its flood,
+   * and the ids and depth stored for it, are skipped with its draws.
+   */
+  private effectWorks(e: EffectInstance): boolean {
+    return e.weight > 0 || (!!(e.particles || e.grid) && !this.simHeld(e))
+  }
+
+  /** A scheduled pool or grid that has not moved holds still: a paused
+   *  transport, or a time outside every window (see stepParticles). */
+  private simHeld(e: EffectInstance): boolean {
+    return e.window !== null && !e.simReset && e.simStep === 0 && e.simReplay === 0 && !e.simNudge
+  }
+
+  /**
+   * What the scene pass stores, for this frame's readers. After the effects'
+   * schedules, so an effect switched off by its clip stops costing the frame,
+   * and one entering its clip is stored for on the frame it first draws.
+   */
+  private settleSceneStores(): void {
+    // The field pairs the composite reads, on the frame they are drawn — the
+    // camera uniforms went out before the schedules were known.
+    const pairs = this.fieldPairsDrawn()
+    const off = (pairs.half && this.filtersDrawn() === 0 ? 0 : 1) + (pairs.full ? 0 : 2)
+    if (off !== this.fieldPairsOff && this.compositeUniformBuffer) {
+      this.fieldPairsOff = off
+      this.compositeUniformData[23] = off
+      this.device.queue.writeBuffer(this.compositeUniformBuffer, 23 * 4, this.compositeUniformData.buffer as ArrayBuffer, 23 * 4, 4)
+    }
+    // ANY effect: one foreground mount anywhere in the scene, or one ribbon,
+    // is enough to make the pass store its depth instead of discarding it.
+    // Ribbons are NOT in this list, and removing them is the single largest
+    // bandwidth saving in the frame on a tile-based GPU.
+    //
+    // They were, from when a ribbon was its own layer drawn after the scene and
+    // depth-tested BY HAND against the stored buffer. That layer is gone —
+    // ribbons draw inside this pass and the hardware depth test replaced what
+    // they read it for (see trails.ts, "Binding 3 is GONE"). The clause outlived
+    // the change by about twelve hours and then sat here.
+    //
+    // What it cost: this flag decides whether the pass STORES its depth or
+    // discards it into tile memory, and the buffer is depth32float-stencil8 at
+    // the pass's sample count — on a retina canvas that is a nine-figure number
+    // of bytes written to RAM every frame, for a texture nothing then sampled.
+    // Chrome hides it (an immediate-mode GPU has depth in memory regardless);
+    // Apple's TBDR does not, which is exactly the reported shape: adding a hand
+    // ribbon costs a lot of fps on Safari and almost nothing on Chrome.
+    //
+    // The two real readers are both in the composite and both have their own
+    // flag above: linearDepth() feeds the DoF gather and the depth handed to a
+    // foreground mount. Nothing else binds depthTex at all.
+    // The scattering pass is the third reader: it rejects taps across a depth
+    // step and scales its width by distance, so a scene wearing a subsurface
+    // look stores depth for as long as it does.
+    // Motion blur is a fourth: its velocity pass tests against this depth and
+    // its gather rebuilds the camera's motion from it.
+    const depthRead =
+      this.depthOfField.enabled || this.aovCapture || this.effects.some((e) => e.hasForeground && this.effectWorks(e)) || this.subsurfaceInUse() || this.motionBlur !== null
+    this.renderPassDescriptor.depthStencilAttachment!.depthStoreOp = depthRead ? "store" : "discard"
+    if (depthRead) this.writeDepthOfFieldUniforms()
+    // The id attachment, on exactly the same terms as the depth above it.
+    //
+    // It is the most expensive STORE in the pass — rg16uint at the pass's sample
+    // count, ~33MB a frame at 1080p — and a uint target cannot be resolved, so
+    // storing is the only way to get it out. It was stored unconditionally, for
+    // every scene, whether or not anything read it. Nothing usually does: the
+    // readers are rzObjectAt / rzMaterialAt in an effect that masks itself to one
+    // character, and the id-buffer debug view.
+    //
+    // Discarding is not the same as removing. Every pipeline still declares the
+    // attachment and the pass still carries it, so nothing is rebuilt and no
+    // shader changes — the frame is bit-identical either way, because the only
+    // difference is whether tile memory is written back to RAM after a pass
+    // whose result no one is going to read.
+    const idAtt = (this.renderPassDescriptor.colorAttachments as GPURenderPassColorAttachment[])[2]
+    if (idAtt) {
+      // The flood seeds from the id attachment, so an effect that reads only the
+      // DISTANCE still needs the ids kept — it just never names them itself.
+      // An effect at weight 0 reads neither: it draws nothing this frame.
+      const idsRead = this.idDebug || this.aovCapture || this.effects.some((e) => (e.readsIds || e.readsCastDistance) && this.effectWorks(e))
+      idAtt.storeOp = idsRead ? "store" : "discard"
+    }
+  }
+
   private evaluateEffectSchedules(): void {
     // Read ONCE: it walks the cast, and every effect wants the same answer.
     const transport = this.transportTime()
@@ -11169,128 +11488,10 @@ fn neutral(color: vec3f) -> vec3f {
       this.sssBindGroupX = null
       this.sssBindGroupY = null
 
-      // The floor mirror's targets — FULL resolution, the same attachment
-      // contract and sample count as the scene pass, which is what lets the
-      // mirror bundles reuse every scene pipeline unchanged. Half res was the
-      // first cut and read soft at mirror 1 (user call, 2026-08-16); the blur
-      // dial makes softness a CHOICE now, so the base target is sharp. Aux and
-      // id are along for pipeline compatibility and discarded; only the HDR
-      // colour resolves to something samplable.
-      const mw = width
-      const mh = height
-      this.mirrorColorMsTexture?.destroy()
-      this.mirrorColorTexture?.destroy()
-      this.mirrorMaskMsTexture?.destroy()
-      this.mirrorIdMsTexture?.destroy()
-      this.mirrorDepthTexture?.destroy()
-      this.reflectionDebugBindGroup = null
-      this.mirrorColorMsTexture = this.device.createTexture({
-        label: "mirror HDR (msaa)",
-        size: [mw, mh],
-        sampleCount: Engine.MULTISAMPLE_COUNT,
-        format: this.hdrFormat,
-        usage: GPUTextureUsage.RENDER_ATTACHMENT,
-      })
-      // Mipped: the blur dial samples a higher level, and the chain below
-      // fills the levels with the bloom pyramid's own 13-tap downsample. Mip 0
-      // is the resolve target; the ground's view spans them all, and a blur of
-      // exactly zero reads only level 0, which is why an unfilled chain is
-      // safe for scenes that never touch the dial.
-      this.mirrorMipCount = Math.max(1, Math.min(6, Math.floor(Math.log2(Math.min(mw, mh))) - 2))
-      this.mirrorColorTexture = this.device.createTexture({
-        label: "mirror HDR resolve",
-        size: [mw, mh],
-        mipLevelCount: this.mirrorMipCount,
-        format: this.hdrFormat,
-        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
-      })
-      this.mirrorColorView = this.mirrorColorTexture.createView()
-      this.mirrorMipViews = []
-      for (let i = 0; i < this.mirrorMipCount; i++) {
-        this.mirrorMipViews.push(this.mirrorColorTexture.createView({ baseMipLevel: i, mipLevelCount: 1 }))
-      }
-      this.mirrorBlurBindGroups = null
-      this.mirrorMaskMsTexture = this.device.createTexture({
-        label: "mirror aux (msaa)",
-        size: [mw, mh],
-        sampleCount: Engine.MULTISAMPLE_COUNT,
-        format: Engine.BLOOM_MASK_FORMAT,
-        usage: GPUTextureUsage.RENDER_ATTACHMENT,
-      })
-      this.mirrorMaskTexture = this.device.createTexture({
-        label: "mirror aux resolve (coverage)",
-        size: [mw, mh],
-        mipLevelCount: this.mirrorMipCount,
-        format: Engine.BLOOM_MASK_FORMAT,
-        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
-      })
-      this.mirrorMaskView = this.mirrorMaskTexture.createView()
-      this.mirrorMaskMipViews = []
-      for (let i = 0; i < this.mirrorMipCount; i++) {
-        this.mirrorMaskMipViews.push(this.mirrorMaskTexture.createView({ baseMipLevel: i, mipLevelCount: 1 }))
-      }
-      this.mirrorMaskBlurBindGroups = null
-      this.mirrorIdMsTexture = mrtIdsEnabled()
-        ? this.device.createTexture({
-            label: "mirror id (msaa, discarded)",
-            size: [mw, mh],
-            sampleCount: Engine.MULTISAMPLE_COUNT,
-            format: SCENE_ID_FORMAT,
-            usage: GPUTextureUsage.RENDER_ATTACHMENT,
-          })
-        : null
-      this.mirrorDepthTexture = this.device.createTexture({
-        label: "mirror depth",
-        size: [mw, mh],
-        sampleCount: Engine.MULTISAMPLE_COUNT,
-        format: this.depthFormat,
-        // TEXTURE_BINDING: the ground reads it back for depth-proportional
-        // blur — how far behind the mirror surface the reflection sits.
-        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
-      })
-      this.mirrorDepthReadView = this.mirrorDepthTexture.createView({ aspect: "depth-only" })
-      const mirrorColor: GPURenderPassColorAttachment = {
-        view: this.mirrorColorMsTexture.createView(),
-        resolveTarget: this.mirrorMipViews[0],
-        clearValue: { r: 0, g: 0, b: 0, a: 0 },
-        loadOp: "clear",
-        storeOp: "discard",
-      }
-      const mirrorMask: GPURenderPassColorAttachment = {
-        view: this.mirrorMaskMsTexture.createView(),
-        // RESOLVED now rather than discarded: .g is the reflection's coverage.
-        // Mip 0 of the chain, not the whole-chain view: a resolve target is a
-        // single level.
-        resolveTarget: this.mirrorMaskMipViews[0],
-        clearValue: { r: 0, g: 0, b: 0, a: 0 },
-        loadOp: "clear",
-        storeOp: "discard",
-      }
-      const mirrorId: GPURenderPassColorAttachment | null = this.mirrorIdMsTexture
-        ? {
-            view: this.mirrorIdMsTexture.createView(),
-            clearValue: { r: 0, g: 0, b: 0, a: 0 },
-            loadOp: "clear",
-            storeOp: "discard",
-          }
-        : null
-      this.mirrorPassDescriptor = {
-        label: "mirror pass",
-        colorAttachments: mirrorId ? [mirrorColor, mirrorMask, mirrorId] : [mirrorColor, mirrorMask],
-        depthStencilAttachment: {
-          view: this.mirrorDepthTexture.createView(),
-          depthClearValue: this.depthClear,
-          depthLoadOp: "clear",
-          // Stored, not discarded: the ground's blur reads it. Stencil stays
-          // discarded — nothing reads stencil back.
-          depthStoreOp: "store",
-          stencilClearValue: 0,
-          stencilLoadOp: "clear",
-          stencilStoreOp: "discard",
-        },
-      }
-      // The ground and the mirror surface both bind the reflection resolve;
-      // rebind both against the new one.
+      // The floor mirror's targets: remade at the new size if a reflection is
+      // on, and not made at all otherwise (ensureMirrorTargets).
+      this.releaseMirrorTargets()
+      if (this.reflectionActive) this.createMirrorTargets(width, height)
       this.buildGroundBindGroup()
       this.buildMirrorSurfaceBindGroup()
 
@@ -13838,6 +14039,17 @@ fn neutral(color: vec3f) -> vec3f {
       this.lightsData[b + 18] = tube ? tube.z : 0
       this.lightsData[b + 19] = 0
     }
+    // Which kinds the shading has to carry (updateLampKinds), from the records.
+    const kinds = { tubes: false, cookies: false, spots: false }
+    for (let i = 0; i < list.length; i++) {
+      const b = LIGHT_HEADER + i * LIGHT_STRIDE
+      const d = this.lightsData
+      if (d[b + 16] !== 0 || d[b + 17] !== 0 || d[b + 18] !== 0) kinds.tubes = true
+      if (d[b + 15] > 0) kinds.cookies = true
+      if (d[b + 11] > -1) kinds.spots = true
+    }
+    this.docLampKinds = kinds
+    this.updateLampKinds(kinds)
     // The grid, from the records as STORED — normalised aim, clamped reach, the
     // cosines in f32 — so it indexes exactly what the shader will evaluate.
     const grid = buildLightGrid(
@@ -13968,6 +14180,13 @@ fn neutral(color: vec3f) -> vec3f {
   // and the drawn pose is interpolated between substeps, so a 240Hz display
   // costs four interpolations per simulation step, not four simulations.
   runRenderLoop(callback?: () => void) {
+    // ONE LOOP. A second call used to start a second loop beside the first;
+    // each overwrote animationFrameId, so stopRenderLoop could only ever cancel
+    // one, and the other went on rendering on wall time through the next
+    // export, moving the clip under it. Each loop now carries its generation
+    // and ends when a newer one starts or the loop is stopped.
+    this.stopRenderLoop()
+    const generation = ++this.renderLoopGeneration
     this.renderLoopCallback = callback || null
 
     // At most two frames with the GPU at once. Chrome holds requestAnimationFrame
@@ -13979,6 +14198,7 @@ fn neutral(color: vec3f) -> vec3f {
     let inFlight = 0
     const landed = () => void inFlight--
     const loop = () => {
+      if (generation !== this.renderLoopGeneration) return
       this.animationFrameId = requestAnimationFrame(loop)
       if (inFlight >= 2) return
       this.render()
@@ -13994,7 +14214,10 @@ fn neutral(color: vec3f) -> vec3f {
     this.animationFrameId = requestAnimationFrame(loop)
   }
 
+  private renderLoopGeneration = 0
+
   stopRenderLoop() {
+    this.renderLoopGeneration++
     if (this.animationFrameId !== null) {
       cancelAnimationFrame(this.animationFrameId)
       this.animationFrameId = null
@@ -14528,7 +14751,7 @@ fn neutral(color: vec3f) -> vec3f {
     // destroyed below, and would otherwise go on drawing from them.
     this.nativeLooks?.remove(name)
     inst.model.stop()
-    for (const tex of inst.materialNormals.values()) tex.destroy()
+    for (const tex of inst.materialNormals.values()) this.releaseGroupMap(tex)
     inst.materialNormals.clear()
     for (const path of inst.textureCacheKeys) {
       const tex = this.textureCache.get(path)
@@ -15575,8 +15798,8 @@ fn neutral(color: vec3f) -> vec3f {
    *  without the other is how a re-apply leaks GPU memory a frame at a time. */
   private destroyInstall(install: GroupInstall): void {
     install.uniformBuffer.destroy()
-    for (const tex of install.images ?? []) tex?.destroy()
-    for (const set of Object.values(install.imagesByMaterial ?? {})) for (const tex of set) tex?.destroy()
+    for (const tex of install.images ?? []) this.releaseGroupMap(tex)
+    for (const set of Object.values(install.imagesByMaterial ?? {})) for (const tex of set) this.releaseGroupMap(tex)
   }
 
   /**
@@ -15627,8 +15850,37 @@ fn neutral(color: vec3f) -> vec3f {
     return this.effectTextureSamplerCache
   }
 
+  /**
+   * The GPU copy of each decoded picture, shared by every slot that names it.
+   *
+   * A converted stage writes its maps per MATERIAL, and most of them are the
+   * same few pictures: one stage carried 387 map files that were 75 pictures,
+   * and uploading each slot on its own came to 6 GB of textures where 1.35 GB
+   * holds the same pixels. Keyed by the decoded image itself plus how it is
+   * uploaded, so a host that hands the same ImageBitmap to many materials gets
+   * one texture. Only ImageBitmaps: a canvas or an <img> can be redrawn under
+   * the same object, and a shared texture would keep the old picture.
+   */
+  private sharedGroupMaps = new WeakMap<ImageBitmap, Map<string, GPUTexture>>()
+  private groupMapUses = new Map<GPUTexture, { uses: number; source: ImageBitmap | null; key: string }>()
+
+  /** One use of a group map fewer; the texture goes with its last use. */
+  private releaseGroupMap(tex: GPUTexture | null | undefined): void {
+    if (!tex) return
+    const entry = this.groupMapUses.get(tex)
+    if (!entry) {
+      tex.destroy()
+      return
+    }
+    if (--entry.uses > 0) return
+    this.groupMapUses.delete(tex)
+    if (entry.source) this.sharedGroupMaps.get(entry.source)?.delete(entry.key)
+    tex.destroy()
+  }
+
   /** Upload a group's image maps. Sources are decoded images the host already
-   *  holds; the engine never fetches, matching how models and motions arrive. */
+   *  holds; the engine never fetches, matching how models and motions arrive.
+   *  Every texture returned is one use, given back through releaseGroupMap. */
   private uploadGroupImages(group: StyleGroup, slots = group.images): (GPUTexture | null)[] | undefined {
     if (!slots?.length) return undefined
     return slots.slice(0, 4).map((entry) => {
@@ -15638,21 +15890,32 @@ fn neutral(color: vec3f) -> vec3f {
       const width = Math.max(1, "naturalWidth" in src ? src.naturalWidth : src.width)
       const height = Math.max(1, "naturalHeight" in src ? src.naturalHeight : src.height)
       const mipLevelCount = wrapped && entry.mipmaps ? Math.floor(Math.log2(Math.max(width, height))) + 1 : 1
+      const srgb = wrapped && entry.srgb === true
+      const premultiplied = wrapped && entry.premultiplied === true
+      const bitmap = typeof ImageBitmap !== "undefined" && src instanceof ImageBitmap ? src : null
+      const key = `${srgb ? 1 : 0}${premultiplied ? 1 : 0}${mipLevelCount}`
+      const shared = bitmap ? this.sharedGroupMaps.get(bitmap)?.get(key) : undefined
+      if (shared) {
+        this.groupMapUses.get(shared)!.uses++
+        return shared
+      }
       const tex = this.device.createTexture({
         label: `group map: ${group.id}`,
         size: [width, height],
         mipLevelCount,
         // Colour maps decode to linear on sample, the way material textures do;
         // data maps must not, or every threshold packed in their channels moves.
-        format: wrapped && entry.srgb ? "rgba8unorm-srgb" : "rgba8unorm",
+        format: srgb ? "rgba8unorm-srgb" : "rgba8unorm",
         usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
       })
-      this.device.queue.copyExternalImageToTexture(
-        { source: src },
-        { texture: tex, premultipliedAlpha: wrapped && entry.premultiplied === true },
-        [width, height],
-      )
+      this.device.queue.copyExternalImageToTexture({ source: src }, { texture: tex, premultipliedAlpha: premultiplied }, [width, height])
       if (mipLevelCount > 1) this.generateMipmaps(tex, mipLevelCount)
+      this.groupMapUses.set(tex, { uses: 1, source: bitmap, key })
+      if (bitmap) {
+        let byKey = this.sharedGroupMaps.get(bitmap)
+        if (!byKey) this.sharedGroupMaps.set(bitmap, (byKey = new Map()))
+        byKey.set(key, tex)
+      }
       return tex
     })
   }
@@ -15830,7 +16093,7 @@ fn neutral(color: vec3f) -> vec3f {
       }
       // A bundle holds the bind group it recorded (see upsertStyleGroup).
       this.bundlesDirty = true
-      previous?.destroy()
+      this.releaseGroupMap(previous)
     }
     const has = inst.materialNormals.has(materialName)
     const scale = options.scale !== undefined && options.scale > 0 ? options.scale : 1
@@ -17974,13 +18237,13 @@ fn neutral(color: vec3f) -> vec3f {
         { binding: 5, resource: { buffer: this.shadowLightVPBuffer } },
         { binding: 6, resource: { buffer: this.lightsBuffer } },
         { binding: 8, resource: { buffer: this.mirrorVPBuffer } },
-        // Created in handleResize, which runs during init — before any ground
-        // can exist to bind it.
-        { binding: 9, resource: this.mirrorColorView! },
+        // The stand-ins while no reflection is on: the mirror targets exist
+        // only then (ensureMirrorTargets), and the ground samples them only then.
+        { binding: 9, resource: this.mirrorColorView ?? this.mirrorDummyColorView! },
         { binding: 10, resource: this.materialSampler },
-        { binding: 11, resource: this.mirrorDepthReadView! },
+        { binding: 11, resource: this.mirrorDepthReadView ?? this.mirrorDummyDepthView! },
         { binding: 12, resource: this.groundNoiseView },
-        { binding: 13, resource: this.mirrorMaskView! },
+        { binding: 13, resource: this.mirrorMaskView ?? this.mirrorDummyColorView! },
         { binding: 14, resource: { buffer: this.groundClipOffBuffer } },
         { binding: 15, resource: this.cookieView },
       ],
@@ -20037,60 +20300,6 @@ fn neutral(color: vec3f) -> vec3f {
     // foreground with a stale pair would read metres from the wrong frustum. The
     // write leaves dofU[0].x at 0 while DoF is off, so refreshing it does not
     // switch the gather on.
-    const dofOn = this.depthOfField.enabled
-    // ANY effect: one foreground mount anywhere in the scene, or one ribbon,
-    // is enough to make the pass store its depth instead of discarding it.
-    // Ribbons are NOT in this list, and removing them is the single largest
-    // bandwidth saving in the frame on a tile-based GPU.
-    //
-    // They were, from when a ribbon was its own layer drawn after the scene and
-    // depth-tested BY HAND against the stored buffer. That layer is gone —
-    // ribbons draw inside this pass and the hardware depth test replaced what
-    // they read it for (see trails.ts, "Binding 3 is GONE"). The clause outlived
-    // the change by about twelve hours and then sat here.
-    //
-    // What it cost: this flag decides whether the pass STORES its depth or
-    // discards it into tile memory, and the buffer is depth32float-stencil8 at
-    // the pass's sample count — on a retina canvas that is a nine-figure number
-    // of bytes written to RAM every frame, for a texture nothing then sampled.
-    // Chrome hides it (an immediate-mode GPU has depth in memory regardless);
-    // Apple's TBDR does not, which is exactly the reported shape: adding a hand
-    // ribbon costs a lot of fps on Safari and almost nothing on Chrome.
-    //
-    // The two real readers are both in the composite and both have their own
-    // flag above: linearDepth() feeds the DoF gather and the depth handed to a
-    // foreground mount. Nothing else binds depthTex at all.
-    // The scattering pass is the third reader: it rejects taps across a depth
-    // step and scales its width by distance, so a scene wearing a subsurface
-    // look stores depth for as long as it does.
-    // Motion blur is a fourth: its velocity pass tests against this depth and
-    // its gather rebuilds the camera's motion from it.
-    const depthRead =
-      dofOn || this.aovCapture || this.effects.some((e) => e.hasForeground) || this.subsurfaceInUse() || this.motionBlur !== null
-    this.renderPassDescriptor.depthStencilAttachment!.depthStoreOp = depthRead ? "store" : "discard"
-    if (depthRead) this.writeDepthOfFieldUniforms()
-
-    // The id attachment, on exactly the same terms as the depth above it.
-    //
-    // It is the most expensive STORE in the pass — rg16uint at the pass's sample
-    // count, ~33MB a frame at 1080p — and a uint target cannot be resolved, so
-    // storing is the only way to get it out. It was stored unconditionally, for
-    // every scene, whether or not anything read it. Nothing usually does: the
-    // readers are rzObjectAt / rzMaterialAt in an effect that masks itself to one
-    // character, and the id-buffer debug view.
-    //
-    // Discarding is not the same as removing. Every pipeline still declares the
-    // attachment and the pass still carries it, so nothing is rebuilt and no
-    // shader changes — the frame is bit-identical either way, because the only
-    // difference is whether tile memory is written back to RAM after a pass
-    // whose result no one is going to read.
-    const idAtt = (this.renderPassDescriptor.colorAttachments as GPURenderPassColorAttachment[])[2]
-    if (idAtt) {
-      // The flood seeds from the id attachment, so an effect that reads only the
-      // DISTANCE still needs the ids kept — it just never names them itself.
-      const idsRead = this.idDebug || this.aovCapture || this.effects.some((e) => e.readsIds || e.readsCastDistance)
-      idAtt.storeOp = idsRead ? "store" : "discard"
-    }
 
     // The stage's reflection probe, when one is due: its own submits, ahead of
     // this frame's, so every material below reads the fresh cube.
@@ -20106,6 +20315,7 @@ fn neutral(color: vec3f) -> vec3f {
     // are settled, before the passes that draw from them.
     // Before reflectionActive is read: this is what decides it.
     this.syncMirrorFromEffects()
+    this.ensureMirrorTargets()
     if (this.reflectionActive) this.updateMirrorCamera()
     if (hasModels) this.dispatchCull(encoder)
     // After the cull, which is what recomputes the spheres it unions.
@@ -20195,6 +20405,7 @@ fn neutral(color: vec3f) -> vec3f {
     // caller so that playback, the export loop and a warm-up pass cannot
     // disagree about when an effect is alive — none of them has to remember it.
     this.evaluateEffectSchedules()
+    this.settleSceneStores()
     // The dials' keys and the bones and points they follow, on this frame —
     // after the schedules, before anything reads an effect's block.
     this.evaluateEffectParams()
@@ -20519,10 +20730,12 @@ fn neutral(color: vec3f) -> vec3f {
             }
             if (!result.ok) return
             const module = this.cachedShaderModule(result.wgsl, `style group: ${g.id} (${renderClass}${blend === groupBlend ? "" : `, ${blend}`})`)
+            // The lamp kinds the install will ask for, so these are the pipelines it finds.
+            const lamps = result.wgsl.includes("override RZ_LAMP_TUBES") ? this.lampConstants() : null
             await Promise.all([
-              this.createRenderClassPipeline(renderClass, module, false, true, blend),
-              this.createRenderClassPipeline(renderClass, module, false, false, blend),
-              renderClass === "hair" ? this.createRenderClassPipeline(renderClass, module, true, true, blend) : null,
+              this.createRenderClassPipeline(renderClass, module, false, true, blend, lamps),
+              this.createRenderClassPipeline(renderClass, module, false, false, blend, lamps),
+              renderClass === "hair" ? this.createRenderClassPipeline(renderClass, module, true, true, blend, lamps) : null,
             ]).catch(() => {})
           }),
         )
@@ -21249,12 +21462,89 @@ fn neutral(color: vec3f) -> vec3f {
     return { ...group, images }
   }
 
+  /**
+   * THE LAMP KINDS THE SCENE HAS — tubes, cookies, spots — which the material
+   * pipelines are built for (RZ_LAMP_* in shaders/lights.ts): a kind no lamp
+   * uses is compiled out. An effect's lamps are written on the GPU, so any
+   * effect with lamps turns every kind on.
+   */
+  private lampKinds = { tubes: false, cookies: false, spots: false }
+  private lampKindsKey = "---"
+  private lampRefreshTimer: ReturnType<typeof setTimeout> | null = null
+  /** Style-group compiles running, per model: a lamp-kind rebuild waits for them. */
+  private compilesInFlight = new Map<string, number>()
+
+  private lampConstants(): Record<string, number> {
+    const k = this.lampKinds
+    return { RZ_LAMP_TUBES: k.tubes ? 1 : 0, RZ_LAMP_COOKIES: k.cookies ? 1 : 0, RZ_LAMP_SPOTS: k.spots ? 1 : 0 }
+  }
+
+  /** Called whenever the lamps or the effects change; rebuilds only on a change of KIND. */
+  private updateLampKinds(doc: { tubes: boolean; cookies: boolean; spots: boolean }): void {
+    const fx = this.effects.some((e) => e.lights)
+    const next = { tubes: doc.tubes || fx, cookies: doc.cookies || fx, spots: doc.spots || fx }
+    const key = `${next.tubes ? "t" : "-"}${next.cookies ? "c" : "-"}${next.spots ? "s" : "-"}`
+    if (key === this.lampKindsKey) return
+    this.lampKinds = next
+    this.lampKindsKey = key
+    this.scheduleLampRefresh()
+  }
+  private docLampKinds = { tubes: false, cookies: false, spots: false }
+
+  private scheduleLampRefresh(): void {
+    if (this.lampRefreshTimer !== null) return
+    this.lampRefreshTimer = setTimeout(() => {
+      this.lampRefreshTimer = null
+      this.refreshLampVariants()
+    }, 50)
+  }
+
+  /**
+   * Recompile every installed look built for other lamp kinds, in place: the
+   * old pipelines draw until the new ones land, as for any re-apply. A model
+   * with a compile already running is left to it — that compile may be a new
+   * look the host just asked for, and must not lose to its predecessor — and
+   * is visited again when it ends.
+   */
+  private refreshLampVariants(): void {
+    for (const inst of this.modelInstances.values()) {
+      if (this.compilesInFlight.get(inst.name)) continue
+      const stale = [...inst.styleGroups.values()].filter((i) => i.lampKey !== this.lampKindsKey)
+      if (!stale.length) continue
+      void Promise.all(stale.map((i) => this.compileAndInstallGroup(inst, i.group, i.compileOptions))).then(() => {
+        if (this.modelInstances.get(inst.name) === inst) this.assignDrawCallGroups(inst, this.currentClaims(inst))
+      })
+    }
+  }
+
   private async compileAndInstallGroup(
     inst: ModelInstance,
     groupIn: StyleGroup,
     opts?: CompileOptions,
   ): Promise<ApplyStyleGroupResult> {
+    this.compilesInFlight.set(inst.name, (this.compilesInFlight.get(inst.name) ?? 0) + 1)
+    try {
+      return await this.compileAndInstallGroupNow(inst, groupIn, opts)
+    } finally {
+      const left = (this.compilesInFlight.get(inst.name) ?? 1) - 1
+      if (left > 0) this.compilesInFlight.set(inst.name, left)
+      else {
+        this.compilesInFlight.delete(inst.name)
+        // Kinds may have changed while it ran; its result may be for the old ones.
+        if ([...inst.styleGroups.values()].some((i) => i.lampKey !== this.lampKindsKey)) this.scheduleLampRefresh()
+      }
+    }
+  }
+
+  private async compileAndInstallGroupNow(
+    inst: ModelInstance,
+    groupIn: StyleGroup,
+    opts?: CompileOptions,
+  ): Promise<ApplyStyleGroupResult> {
     const group = await this.withGraphImages(groupIn)
+    // The kinds as they are NOW: the install records what it was built for.
+    const lampKey = this.lampKindsKey
+    const lampConstants = this.lampConstants()
     const renderClass = group.renderClass ?? "auto"
     const alphaMode = group.alphaMode ?? "opaque"
     // THE MAPS ARE PART OF THE SIGNATURE, because a matching one skips the
@@ -21279,6 +21569,7 @@ fn neutral(color: vec3f) -> vec3f {
       im: group.images?.length ?? 0,
       ibm: Object.keys(group.imagesByMaterial ?? {}).sort(),
       bls: blends,
+      lk: lampKey,
     })
     const existing = inst.styleGroups.get(group.id)
     if (existing && existing.signature === signature) {
@@ -21307,8 +21598,9 @@ fn neutral(color: vec3f) -> vec3f {
       this.device.pushErrorScope("validation")
       const module = this.cachedShaderModule(r.wgsl, `style group: ${group.id} (${renderClass}${blend === blends[0] ? "" : `, ${blend}`})`)
       const scopePromise = this.device.popErrorScope()
+      const lamps = r.wgsl.includes("override RZ_LAMP_TUBES") ? lampConstants : null
       const variant = (overEyes: boolean, depthWrite: boolean) =>
-        this.createRenderClassPipeline(renderClass, module, overEyes, depthWrite, blend).then(async (p) => {
+        this.createRenderClassPipeline(renderClass, module, overEyes, depthWrite, blend, lamps).then(async (p) => {
           if (singleSided) await this.buildSidedTwin(p, false)
           return p
         })
@@ -21378,7 +21670,13 @@ fn neutral(color: vec3f) -> vec3f {
 
     // The outgoing install's maps go with it — a re-apply that changes images
     // would otherwise strand the old textures for the life of the model.
-    const previousImages = inst.styleGroups.get(group.id)?.images
+    // Both kinds: the per-material maps were left out once, and a re-apply
+    // that changed a stage's look stranded every one of them.
+    const previous = inst.styleGroups.get(group.id)
+    const previousImages = [
+      ...(previous?.images ?? []),
+      ...Object.values(previous?.imagesByMaterial ?? {}).flat(),
+    ]
     inst.styleGroups.set(group.id, {
       group,
       renderClass,
@@ -21397,6 +21695,8 @@ fn neutral(color: vec3f) -> vec3f {
         : undefined,
       slotMap: result.slotMap,
       signature,
+      lampKey,
+      compileOptions: opts,
     })
     // Rebind this group's draw calls before the old textures go.
     //
@@ -21424,7 +21724,7 @@ fn neutral(color: vec3f) -> vec3f {
     // are destroyed on the next line — the same failure the comment above
     // describes, one level further out.
     this.bundlesDirty = true
-    for (const tex of previousImages ?? []) tex?.destroy()
+    for (const tex of previousImages) this.releaseGroupMap(tex)
     this.writeGroupDefaults(uniformBuffer, group, result.slotMap)
     // The defaults just overwrote whatever a track had driven into this buffer.
     // A track is only written when its value CHANGES, so a flat one would never
@@ -21576,6 +21876,8 @@ fn neutral(color: vec3f) -> vec3f {
     overEyes: boolean,
     depthWrite = true,
     blend: StyleBlend = "over",
+    /** The RZ_LAMP_* values, for a module that declares them; null for one that does not. */
+    lamps: Record<string, number> | null = null,
   ): Promise<GPURenderPipeline> {
     const base = {
       label: `style ${renderClass}${overEyes ? " (over eyes)" : ""}`,
@@ -21594,7 +21896,7 @@ fn neutral(color: vec3f) -> vec3f {
       depthCompare: this.depthAhead,
     }
     let depthStencil: GPUDepthStencilState = plainDepth
-    let constants: Record<string, number> | undefined
+    let constants: Record<string, number> | undefined = lamps ? { ...lamps } : undefined
     if (renderClass === "hair" && !overEyes) {
       depthStencil = {
         ...plainDepth,
@@ -21604,7 +21906,7 @@ fn neutral(color: vec3f) -> vec3f {
         stencilWriteMask: 0,
       }
     } else if (renderClass === "hair" && overEyes) {
-      constants = { IS_OVER_EYES: 1 }
+      constants = { ...constants, IS_OVER_EYES: 1 }
       depthStencil = {
         format: this.depthFormat,
         depthWriteEnabled: false,
@@ -22412,9 +22714,8 @@ fn neutral(color: vec3f) -> vec3f {
       u[20] = v[2]
       u[21] = v[6]
       u[22] = v[10]
-      // A drawn filter consumed the half pair (renderFieldPass); the composite
-      // skips it rather than laying it down a second time.
-      u[23] = this.filtersDrawn() > 0 ? 1 : 0
+      // Which field pairs the composite leaves out (settleSceneStores).
+      u[23] = this.fieldPairsOff
       // Effect clock + canvas size (viewU[6]) — written on the same refresh.
       // The effect clock, on the SCENE's time rather than the wall's.
       //

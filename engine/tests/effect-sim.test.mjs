@@ -128,14 +128,17 @@ test("the engine restarts and steps scheduled simulations from advanceSim", () =
   assert.match(evaluate, /fx\.simReplay = sim\.replay/)
 
   const particles = slice("private stepParticles", "private renderParticles")
-  assert.match(particles, /if \(scheduled && !e\.simReset && e\.simStep === 0 && e\.simReplay === 0 && !e\.simNudge\) continue/)
+  assert.match(particles, /if \(this\.simHeld\(e\)\) continue/)
   assert.match(particles, /if \(e\.simReset\) encoder\.clearBuffer\(p\.buffer\)/)
   assert.match(particles, /this\.simPasses\(e, p\.count, scheduled \? e\.simStep : Math\.min\(0\.1, Math\.max\(0, deltaTime\)\), 2\)/)
   // Each pass reads its own uniforms: copied in the encoder, between passes.
   assert.match(particles, /encoder\.copyBufferToBuffer\(staged, i \* 32, p\.uniform, 0, 32\)/)
 
+  // One test for "held still", shared by the pool and the grid.
+  const held = slice("private simHeld(", "\n  }")
+  assert.match(held, /e\.window !== null && !e\.simReset && e\.simStep === 0 && e\.simReplay === 0 && !e\.simNudge/)
   const grid = slice("private stepSim(", "getEffectMounts()")
-  assert.match(grid, /if \(scheduled && !e\.simReset && e\.simStep === 0 && e\.simReplay === 0 && !e\.simNudge\) continue/)
+  assert.match(grid, /if \(this\.simHeld\(e\)\) continue/)
   assert.match(grid, /loadOp: "clear"/)
   assert.match(grid, /grid\.frame = 0/)
   assert.match(grid, /this\.simPasses\(e, grid\.size \* grid\.size, scheduled \? e\.simStep : Math\.min\(0\.1, Math\.max\(0, deltaTime\)\), 1\)/)

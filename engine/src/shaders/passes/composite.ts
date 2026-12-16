@@ -151,8 +151,10 @@ override APPLY_GAMMA: bool = true;
 //            and no on/off uniform either: the pipeline is REBUILT per effect, so
 //            the compiled variant IS the flag.
 // viewU[3] = (camera right, tanHalfFov·aspect); viewU[4] = (camera up, tanHalfFov);
-// viewU[5] = (camera forward, half pair consumed by a filter this frame) — refreshed
-//            per frame while skybox/effect active.
+// viewU[5] = (camera forward, field pairs off this frame) — refreshed per frame
+//            while skybox/effect active. .w = half off + 2 × full off: a pair
+//            nothing drew into this frame is not drawn, and the half pair a
+//            filter consumed is not laid down again (_rzFieldFull/_rzFieldHalf).
 // viewU[6] = (time seconds, view transform id, canvas width, canvas height).
 // viewU[7] = (grade offset.rgb, contrast);  viewU[8] = (grade power.rgb, saturation);
 // viewU[9] = (grade slope.rgb, grade flags) — bit 0 the CDL grade(), bit 1 the
@@ -215,6 +217,19 @@ override APPLY_GAMMA: bool = true;
  *  a TS template literal and one ends it mid-shader.) */
 fn rzFieldMerge(top: vec4f, bot: vec4f) -> vec4f {
   return vec4f(top.rgb + bot.rgb * (1.0 - top.a), top.a + bot.a * (1.0 - top.a));
+}
+
+/** One field layer as the composite lays it down, or nothing for a pair left
+ *  out this frame (viewU[5].w): its texture was not drawn, and holds an older
+ *  frame. select rather than a multiply, so whatever it holds never reaches
+ *  the sum. */
+fn _rzFieldFull(t: texture_2d<f32>, uv: vec2f) -> vec4f {
+  let v = clamp(textureSampleLevel(t, bloomSamp, uv, 0.0), vec4f(0.0), vec4f(1.0));
+  return select(v, vec4f(0.0), viewU[5].w >= 2.0);
+}
+fn _rzFieldHalf(t: texture_2d<f32>, uv: vec2f) -> vec4f {
+  let v = clamp(textureSampleLevel(t, bloomSamp, uv, 0.0), vec4f(0.0), vec4f(1.0));
+  return select(v, vec4f(0.0), viewU[5].w == 1.0 || viewU[5].w == 3.0);
 }
 
 /** The scene's premultiplied HDR light and coverage through the pixel filter
@@ -816,9 +831,9 @@ const BACKGROUND_CALL = /* wgsl */ `
     // With one effect drawing over a cleared target this is identical to the
     // straight form it replaced.
     let bgFx = rzFieldMerge(
-      clamp(textureSampleLevel(fieldBgTex, bloomSamp, fragCoord.xy / fullSz, 0.0), vec4f(0.0), vec4f(1.0)),
-      // The half pair, unless a filter consumed it this frame (viewU[5].w).
-      clamp(textureSampleLevel(fieldBgHalfTex, bloomSamp, fragCoord.xy / fullSz, 0.0), vec4f(0.0), vec4f(1.0)) * (1.0 - viewU[5].w));
+      _rzFieldFull(fieldBgTex, fragCoord.xy / fullSz),
+      // The half pair, unless a filter consumed it or nothing drew in it.
+      _rzFieldHalf(fieldBgHalfTex, fragCoord.xy / fullSz));
     bgPm = bgFx.rgb + bgPm * (1.0 - bgFx.a);
     bgA = bgFx.a + bgA * (1.0 - bgFx.a);
 `
@@ -829,8 +844,8 @@ const BACKGROUND_CALL = /* wgsl */ `
 const FOREGROUND_CALL = /* wgsl */ `
   // Premultiplied, as the background layer above — same reason.
   let fgFx = rzFieldMerge(
-    clamp(textureSampleLevel(fieldFgTex, bloomSamp, fragCoord.xy / fullSz, 0.0), vec4f(0.0), vec4f(1.0)),
-    clamp(textureSampleLevel(fieldFgHalfTex, bloomSamp, fragCoord.xy / fullSz, 0.0), vec4f(0.0), vec4f(1.0)) * (1.0 - viewU[5].w));
+    _rzFieldFull(fieldFgTex, fragCoord.xy / fullSz),
+    _rzFieldHalf(fieldFgHalfTex, fragCoord.xy / fullSz));
   outRgb = fgFx.rgb + outRgb * (1.0 - fgFx.a);
   outA = fgFx.a + outA * (1.0 - fgFx.a);
 `

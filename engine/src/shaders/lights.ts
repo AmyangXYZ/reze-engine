@@ -288,6 +288,16 @@ const RZ_MAX_LIGHTS: u32 = ${MAX_LIGHTS}u;
 // game rig's shapeRadius) says so in word 14.
 const RZ_LAMP_NEAR: f32 = 0.0625;
 
+// THE LAMP KINDS THE SCENE HAS, set per pipeline (Engine.lampConstants). A
+// kind a scene lacks is compiled out of its material pipelines: the tube's
+// integral, the cookie's lookup, the cone. Code that never runs still costs —
+// a shader is given registers for its largest path, and fewer pixels are then
+// shaded at once. True by default, which is every kind: a pipeline that names
+// none (the ground, the light probe) draws what it always drew.
+override RZ_LAMP_TUBES: bool = true;
+override RZ_LAMP_COOKIES: bool = true;
+override RZ_LAMP_SPOTS: bool = true;
+
 /** How many positional lights the scene has. Zero is the ordinary case. */
 fn rzLightCount() -> u32 { return min(u32(bitcast<f32>(_rzLights[0].x)), RZ_MAX_LIGHTS); }
 
@@ -321,7 +331,7 @@ fn rzLightAim(i: u32) -> vec3f { return _rzLightVec(i, 2u).xyz; }
 fn rzLightCookie(i: u32, toLight: vec3f) -> vec3f {
   let k = _rzLightVec(i, 3u).w;
   let a = rzLightAim(i);
-  if (k < 0.5 || dot(a, a) < 0.5) { return vec3f(1.0); }
+  if (!RZ_LAMP_COOKIES || k < 0.5 || dot(a, a) < 0.5) { return vec3f(1.0); }
   let up0 = select(vec3f(0.0, 1.0, 0.0), vec3f(0.0, 0.0, 1.0), abs(a.y) > 0.99);
   let right = normalize(cross(up0, a));
   let up = cross(a, right);
@@ -522,7 +532,7 @@ fn _rzLightOne(i: u32, p: vec3f, n: vec3f) -> vec3f {
   // A tube (see _rzTubeIrradiance): its reach from the point of it nearest
   // p, its light the segment's whole — an aimed one's cosine included, so it
   // takes no cone and no cookie.
-  if (dot(h, h) > 0.0) {
+  if (RZ_LAMP_TUBES && dot(h, h) > 0.0) {
     let q = _rzTubeNearest(p, pr.xyz, h);
     let qd = length(q - p);
     if (qd >= pr.w) { return vec3f(0.0); }
@@ -546,8 +556,15 @@ fn _rzLightOne(i: u32, p: vec3f, n: vec3f) -> vec3f {
   // the outer one, squared for the same soft edge the falloff has. A point
   // light's (-1, -1) divides by the floor and clamps to 1, so it pays one
   // dot product and no branch.
-  let cone = rzLightCone(i);
-  let aim = clamp((dot(-toLight, rzLightAim(i)) - cone.x) / max(cone.y - cone.x, 1e-4), 0.0, 1.0);
+  // A point light's cone is (-1, -1), which saturates this to 1 — so a scene
+  // with no spots skips it and is the same.
+  var aim = 1.0;
+  if (RZ_LAMP_SPOTS) {
+    let cone = rzLightCone(i);
+    aim = clamp((dot(-toLight, rzLightAim(i)) - cone.x) / max(cone.y - cone.x, 1e-4), 0.0, 1.0);
+    // Outside a spot's cone the light is scaled by zero: no cookie read.
+    if (aim <= 0.0) { return vec3f(0.0); }
+  }
   return rzLightColor(i) * rzLightCookie(i, toLight) * (ndl * falloff * aim * aim);
 }
 
