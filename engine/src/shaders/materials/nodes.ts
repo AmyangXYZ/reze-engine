@@ -1026,6 +1026,26 @@ fn layer_weight_facing(blend: f32, n: vec3f, v: vec3f) -> f32 {
 // ray-mmd's skin width, 0 leaves the pixel out of the pass.
 var<private> _rzSubsurface: f32 = 0.0;
 
+// ─── AMBIENT OCCLUSION node ─────────────────────────────────────────
+// Marks this fragment for the screen-space occlusion pass (passes/occlusion.ts)
+// and passes its colour through: the pass multiplies the pixel afterwards.
+var<private> _rzOcclusion: f32 = 0.0;
+
+fn rz_occlusion(strength: f32, color: vec3f) -> vec3f {
+  _rzOcclusion = clamp(strength, 0.0, 1.0);
+  return color;
+}
+
+/** The aux target's .b, as eight bits. A pixel with no occlusion keeps the
+ *  subsurface strength in the low seven (a quarter of it, as before). One
+ *  that asks for occlusion sets the top bit, then three bits of how much
+ *  (1–8 eighths) and four of the subsurface strength. */
+fn rz_aux_mark() -> f32 {
+  if (_rzOcclusion <= 0.0) { return floor(_rzSubsurface * 127.0 + 0.5) / 255.0; }
+  let k = clamp(floor(_rzOcclusion * 8.0 + 0.5), 1.0, 8.0) - 1.0;
+  return (128.0 + 16.0 * k + floor(_rzSubsurface * 15.0 + 0.5)) / 255.0;
+}
+
 fn rz_subsurface(strength: f32, color: vec3f) -> vec3f {
   _rzSubsurface = clamp(strength, 0.0, 4.0) * 0.25;
   return color;
@@ -1065,6 +1085,24 @@ fn bump_world(strength: f32, height: f32, normal: vec3f, world_pos: vec3f) -> ve
   let dhdy = dpdy(height) / max(length(dpdy_pos), 1e-8);
   let perturbed = normalize(normal) - strength * (dhdx * normalize(cross(dpdy_pos, normal)) - dhdy * normalize(cross(normal, dpdx_pos)));
   return normalize(perturbed);
+}
+
+// Blender's Bump node, term for term (node_bump in its
+// gpu_shader_material_bump.glsl): the height is a DISTANCE off the surface in
+// world units, so the slope is true to the surface at any zoom, and strength
+// mixes the surface's normal toward the bumped one instead of scaling the
+// slope. Free of handedness: the determinant carries the frame's.
+fn bump_distance(strength: f32, distance: f32, height: f32, normal: vec3f, world_pos: vec3f) -> vec3f {
+  let N = normalize(normal);
+  let dPdx = dpdx(world_pos);
+  let dPdy = dpdy(world_pos);
+  let Rx = cross(dPdy, N);
+  let Ry = cross(N, dPdx);
+  let det = dot(dPdx, Rx);
+  let surfgrad = dpdx(height) * Rx + dpdy(height) * Ry;
+  let bumped = abs(det) * N - distance * sign(det) * surfgrad;
+  let result = select(N, normalize(bumped), dot(bumped, bumped) > 1e-20);
+  return normalize(mix(N, result, clamp(strength, 0.0, 1.0)));
 }
 
 fn bump_lh(strength: f32, height: f32, normal: vec3f, world_pos: vec3f) -> vec3f {
@@ -1314,7 +1352,7 @@ fn pmx_sphere_map(base: vec3f, strength: f32, N: vec3f) -> vec3f {
 // 1/(max(0.1, L·H²)(4a + 2)), already rises at grazing, and Schlick on top of
 // it counted the rise twice (a third too bright in a glossy floor's
 // reflection of a strip).
-struct _RzLampPair { d: vec3f, s: vec3f, p: vec3f, q: vec3f };
+struct _RzLampPair { d: vec3f, s: vec3f, p: vec3f, q: vec3f, b: vec3f };
 var<private> _rzLampPrincipled: vec3f = vec3f(0.0);
 var<private> _rzLampPrincipledGrazing: vec3f = vec3f(0.0);
 
@@ -1384,7 +1422,7 @@ fn _rzTubeSample(x: vec3f, p: vec3f, n: vec3f, v: vec3f, roughness: f32, facing:
  * light, was 0.2 to 2 times it across one floor.
  */
 fn _rzTubeOne(i: u32, p: vec3f, n: vec3f, v: vec3f, roughness: f32, c: vec3f, h: vec3f, reach: f32) -> _RzLampPair {
-  var out = _RzLampPair(vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0));
+  var out = _RzLampPair(vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0));
   let q = _rzTubeNearest(p, c, h);
   let qd = length(q - p);
   if (qd >= reach) { return out; }
@@ -1437,8 +1475,30 @@ fn _rzTubeOne(i: u32, p: vec3f, n: vec3f, v: vec3f, roughness: f32, c: vec3f, h:
   return out;
 }
 
+// Lit's translucency: set before its lamp walk, which then also sums the light
+// landing on the FAR side of the surface (the prelude normal turned round).
+var<private> _rzLampWantBack: bool = false;
+var<private> _rzLampBack: vec3f;
+/** The mean free path per channel, world units, of the surface being shaded. */
+var<private> _rzLampMfp: vec3f;
+/** The size of form a scatter's reach is measured against when it wraps the
+ *  light round a terminator: a path as long as this wraps it all the way. */
+const RZ_SCATTER_FORM: f32 = 2.5;
+/** How far a shadow's edge is carried, in mean free paths. */
+const RZ_SCATTER_REACH: f32 = 1.5;
+
+/** N·L as a scattering surface receives it, per channel: the light carried
+ *  past the terminator by a path of this length. */
+fn _rzScatterWrap(ndl: f32, mfp: vec3f) -> vec3f {
+  let w = clamp(mfp / RZ_SCATTER_FORM, vec3f(0.0), vec3f(1.0));
+  // between the wrap that keeps a face square to the light whole and the one
+  // that takes from it all the far side gains: fitted to Blender's hair,
+  // skin and wings together
+  return clamp((vec3f(ndl) + w) / pow(vec3f(1.0) + w, vec3f(1.5)), vec3f(0.0), vec3f(1.0));
+}
+
 fn _rzLampOne(i: u32, p: vec3f, n: vec3f, v: vec3f, roughness: f32) -> _RzLampPair {
-  var out = _RzLampPair(vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0));
+  var out = _RzLampPair(vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0));
   if (!_rzLightReaches(i)) { return out; }
   let pr = _rzLightVec(i, 0u);
   let d = pr.xyz - p;
@@ -1447,9 +1507,12 @@ fn _rzLampOne(i: u32, p: vec3f, n: vec3f, v: vec3f, roughness: f32) -> _RzLampPa
   if (dist >= pr.w + length(h)) { return out; }
   if (RZ_LAMP_TUBES && dot(h, h) > 0.0) { return _rzTubeOne(i, p, n, v, roughness, pr.xyz, h, pr.w); }
   let toLight = d / max(dist, 1e-4);
-  let ndlD = max(dot(_rzLampN, toLight), 0.0);
+  let ndlRaw = dot(_rzLampN, toLight);
+  let ndlD = max(ndlRaw, 0.0);
   let ndl = dot(n, toLight);
-  if (ndlD <= 0.0 && ndl <= 0.0) { return out; }
+  // The far side's share is worked out only for a surface that passes light
+  // (Lit's translucency): everything else leaves a lamp behind it here.
+  if (ndlD <= 0.0 && ndl <= 0.0 && !_rzLampWantBack) { return out; }
   let t = clamp(dist / max(pr.w, 1e-4), 0.0, 1.0);
   let t2 = t * t;
   let window = 1.0 - t2 * t2;
@@ -1464,12 +1527,37 @@ fn _rzLampOne(i: u32, p: vec3f, n: vec3f, v: vec3f, roughness: f32) -> _RzLampPa
     // cookie is read and the highlight is worked out for nothing.
     if (aim <= 0.0) { return out; }
   }
-  let c = rzLightColor(i) * rzLightCookie(i, toLight);
+  let cRaw = rzLightColor(i) * rzLightCookie(i, toLight);
+  let shade = _rzLampShadow(i, p, _rzLampN);
+  // A scattering surface: the light wraps past the terminator, and a shadow's
+  // edge is as soft as the path under the surface is long, channel by channel
+  // (red travels furthest). What this adds over the plain diffuse below is
+  // kept apart, as the surface's own.
+  if (_rzLampWantBack) {
+    // each channel's shadow is read over its own path's reach: the longest
+    // and the next, and the shortest halfway from that to the sharp one
+    let m3 = _rzLampMfp * RZ_SCATTER_REACH;
+    let far = max(m3.x, max(m3.y, m3.z));
+    let near = min(m3.x, min(m3.y, m3.z));
+    let mid = m3.x + m3.y + m3.z - far - near;
+    let sFar = _rzLampShadowWide(i, p, _rzLampN, far);
+    let sMid = _rzLampShadowWide(i, p, _rzLampN, mid);
+    let sNear = mix(shade, sMid, clamp(near / max(mid, 1e-4), 0.0, 1.0));
+    let thin = select(select(vec3f(sNear), vec3f(sMid), m3 >= vec3f(mid)), vec3f(sFar), m3 >= vec3f(far));
+    out.b = cRaw * (falloff * aim * aim) * (_rzScatterWrap(ndlRaw, _rzLampMfp) * thin - vec3f(ndlD * shade));
+  }
+  if (ndlD <= 0.0 && ndl <= 0.0) { return out; }
+  let c = cRaw * shade;
   if (ndlD > 0.0) { out.d = c * (ndlD * falloff * aim * aim); }
   if (ndl > 0.0) {
     let k = falloff * aim * aim * rzLightSpecular(i);
     out.s = c * (bsdf_urp(n, toLight, v, ndl, roughness) * k);
-    out.p = c * (_rzGgxSmith(n, toLight, v, roughness) * ndl * k);
+    // A lamp with a size is a wider highlight (Karis' sphere light: the lobe
+    // opened by the angle the bulb fills). Principled's lobe only: URP's
+    // lamps are points, and a game stage's highlights stay as they were. A
+    // lamp that names no size (the default bulb) is a point here too.
+    let wide = sqrt(clamp(roughness * roughness + max(bulb - RZ_LAMP_NEAR, 0.0) / (2.0 * max(dist, 1e-4)), 0.0, 1.0));
+    out.p = c * (_rzGgxSmith(n, toLight, v, wide) * ndl * k);
     out.q = out.p * _rzGrazing(toLight, v);
   }
   return out;
@@ -1480,6 +1568,7 @@ fn rzLampsSpecular(p: vec3f, n: vec3f, v: vec3f, roughness: f32) -> vec3f {
   var s = vec3f(0.0);
   var pr = vec3f(0.0);
   var q = vec3f(0.0);
+  var back = vec3f(0.0);
   // One walk, one call site (see _rzLampWalkStart): the grid's lamps for this
   // cell, then the effects'.
   var walk = _rzLampWalkStart(p);
@@ -1492,7 +1581,9 @@ fn rzLampsSpecular(p: vec3f, n: vec3f, v: vec3f, roughness: f32) -> vec3f {
     s = s + one.s;
     pr = pr + one.p;
     q = q + one.q;
+    back = back + one.b;
   }
+  _rzLampBack = back;
   _rzLampPrincipled = pr;
   _rzLampPrincipledGrazing = q;
   // The first closure's walk speaks for the fragment; a second principled in
@@ -1517,7 +1608,7 @@ fn rzLampsSpecular(p: vec3f, n: vec3f, v: vec3f, roughness: f32) -> vec3f {
 // behind the surface gets neither term, as the game's step(N·L ≥ 0) has it.
 
 fn _rzAddLightOne(i: u32, p: vec3f, n: vec3f, v: vec3f, e: f32) -> _RzLampPair {
-  var out = _RzLampPair(vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0));
+  var out = _RzLampPair(vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0));
   if (!_rzLightReaches(i)) { return out; }
   let pr = _rzLightVec(i, 0u);
   // a tube is met at its nearest point here: a graph's Blinn-Phong glint has
@@ -1544,14 +1635,14 @@ fn _rzAddLightOne(i: u32, p: vec3f, n: vec3f, v: vec3f, e: f32) -> _RzLampPair {
     // cookie is read and the highlight is worked out for nothing.
     if (aim <= 0.0) { return out; }
   }
-  let reach = rzLightColor(i) * rzLightCookie(i, toLight) * (falloff * aim * aim);
+  let reach = rzLightColor(i) * rzLightCookie(i, toLight) * (falloff * aim * aim * _rzLampShadow(i, p, n));
   out.d = reach * ndl;
   out.s = reach * pow(saturate(dot(n, safe_normal(toLight + v))), e) * rzLightSpecular(i);
   return out;
 }
 
 fn rz_additional_lights(p: vec3f, n: vec3f, v: vec3f, e: f32) -> _RzLampPair {
-  var acc = _RzLampPair(vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0));
+  var acc = _RzLampPair(vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0));
   // One walk, one call site (see _rzLampWalkStart in lights.ts).
   var walk = _rzLampWalkStart(p);
   for (var step = 0u; step < RZ_LAMP_WALK_STEPS; step = step + 1u) {
@@ -1564,6 +1655,18 @@ fn rz_additional_lights(p: vec3f, n: vec3f, v: vec3f, e: f32) -> _RzLampPair {
   }
   _rzLampDiffuseTaken = true;
   return acc;
+}
+
+// ─── Principled's sheen ─────────────────────────────────────────────
+// How much light a sheen of weight 1 and a white tint returns at this view
+// angle: EEVEE's own curve, term for term (principled_sheen in Blender's
+// gpu_shader_material_principled.glsl — a fit to the microfibre lobe's
+// albedo). Checked against a sheen-only ball rendered in Blender.
+fn rz_sheen_albedo(nv: f32, roughness: f32) -> f32 {
+  let r = clamp(roughness, 0.0, 1.0);
+  let den = 35.6694 * r * r - 24.4269 * r * nv - 0.1405 * nv * nv + 6.1211 * r + 0.28105 * nv - 0.1405;
+  let num = 58.5299 * r * r - 85.0941 * r * nv + 9.8955 * nv * nv + 1.9250 * r + 74.2268 * nv - 0.2246;
+  return saturate(den / num);
 }
 
 // ─── Lit: URP's PBR, term for term ─────────────
@@ -1641,14 +1744,16 @@ fn rzProbeSpecular(dir: vec3f, wp: vec3f, roughness: f32) -> vec3f {
  * of a larger look it leaves them to the epilogue. The cast's shadow on a
  * stage multiplies the lit part.
  *
- * fresnel 1 draws the direct highlights as Blender's Principled does: GGX
- * with Smith's visibility and Fresnel's reflectance (_rzGrazing),
- * per light — a dark dielectric seen at a grazing angle mirrors a lamp several
- * times as strongly as head on. 0 (the default, every Unity stage) is URP's
- * lobe and reflectance, term for term; between them it mixes.
+ * sheen is Principled's sheen as a colour (weight × tint): Blender's sheen
+ * layer, its strength by view angle measured from Blender (rz_sheen_albedo),
+ * over a surface it dims by what it takes. scatterRadius × scatterScale is the
+ * mean free path under the surface per channel, world units (Principled's
+ * Subsurface Radius × Scale): the light wraps past the terminator and a lamp's
+ * shadow softens over the path's reach. Both zero by default.
  */
 fn urp_lit(base: vec3f, metallic: f32, smoothness: f32, spec: f32, occlusion: f32, emission: vec3f, alpha: f32,
-           fresnel: f32, N: vec3f, L: vec3f, V: vec3f, sun_rgb: vec3f, amb_rgb: vec3f, shadow: f32, wp: vec3f,
+           fresnel: f32, sheen: vec3f, sheenRoughness: f32, scatterRadius: vec3f, scatterScale: f32,
+           N: vec3f, L: vec3f, V: vec3f, sun_rgb: vec3f, amb_rgb: vec3f, shadow: f32, wp: vec3f,
            surface: bool) -> vec4f {
   let m = clamp(metallic, 0.0, 1.0);
   let sm = clamp(smoothness, 0.0, 1.0);
@@ -1665,6 +1770,9 @@ fn urp_lit(base: vec3f, metallic: f32, smoothness: f32, spec: f32, occlusion: f3
   // this reads that cache rather than calling rzLightsDiffuseOnce — whose
   // fallback walk can never run after rzLampsSpecular, but would still be
   // compiled in (D3D inlines every call): a whole second lamp walk per material.
+  let mfp = max(scatterRadius, vec3f(0.0)) * max(scatterScale, 0.0);
+  _rzLampWantBack = mfp.x + mfp.y + mfp.z > 0.0;
+  _rzLampMfp = mfp;
   let lampSpec = rzLampsSpecular(wp, N, V, r);
   var lampDiff = vec3f(0.0);
   if (surface) {
@@ -1684,7 +1792,25 @@ fn urp_lit(base: vec3f, metallic: f32, smoothness: f32, spec: f32, occlusion: f3
   let direct = diffuse * (sun_rgb * (NL * shadow) + lampDiff) + directSpec;
   let indirect = diffuse * amb_rgb * ao
                + rzProbeSpecular(reflect(-V, N), wp, r) * ao * urp_env_brdf(specular, r, sm, reflectivity, NV);
-  let lit = direct + indirect;
+  // Sheen, layered as Principled layers it: the layer returns its colour ×
+  // its albedo at this view angle of all the light the surface receives (sun,
+  // lamps, world), and what lies under it keeps only the rest — a blue sheen
+  // on pale hair makes it bluer AND darker.
+  var layer = vec3f(0.0);
+  var under = 1.0;
+  let sh = max(sheen, vec3f(0.0));
+  if (sh.x + sh.y + sh.z > 0.0) {
+    let cover = sh * rz_sheen_albedo(NV, sheenRoughness);
+    under = 1.0 - saturate(max(cover.x, max(cover.y, cover.z)));
+    layer = cover * a * (sun_rgb * (NL * shadow) + select(vec3f(0.0), _rzLampDiffuse, _rzLampDiffuseSet) + amb_rgb * ao);
+  }
+  // Scatter: what a path under the surface adds to its diffuse — the sun's
+  // light wrapped past the terminator, the lamps' wrapped and let through.
+  var through = vec3f(0.0);
+  if (_rzLampWantBack) {
+    through = diffuse * (sun_rgb * shadow * (_rzScatterWrap(dot(N, L), mfp) - vec3f(NL)) + _rzLampBack);
+  }
+  let lit = (direct + indirect + through) * under + layer;
   return vec4f(lit + max(emission, vec3f(0.0)), a * oneMinusReflectivity + reflectivity);
 }
 

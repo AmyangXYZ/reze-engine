@@ -33,7 +33,8 @@ import { subjectMaskApi } from "./cast-api"
 //   [14] its bulb: the distance inside which the inverse square is held flat
 //        (0 = RZ_LAMP_NEAR)                    [15] its cookie: layer + 1, 0 none
 //   [16..18] a TUBE's half-axis, world space: the lamp is the segment
-//        position ± this, (0,0,0) for a point           [19] unused
+//        position ± this, (0,0,0) for a point
+//   [19] its shadow tile + 1, 0 for none (a spot's, see _rzLampShadow)
 //
 // then the grid: LIGHT_MASK_WORDS words of lamp bits per cell.
 //
@@ -269,6 +270,9 @@ export function lightsApi(
   binding: number,
   layers: string,
   cookies: { binding: number; sampler: string },
+  /** true where the module brings _rzLampShadow (the materials, which bind
+   *  the lamp shadow map); elsewhere a lamp's light is never shadowed. */
+  shadows = false,
 ): string {
   const R = LIGHT_HEADER / 4
   const S = LIGHT_STRIDE / 4
@@ -281,6 +285,7 @@ export function lightsApi(
 @group(${group}) @binding(${cookies.binding}) var _rzCookies: texture_2d_array<f32>;
 
 const RZ_MAX_LIGHTS: u32 = ${MAX_LIGHTS}u;
+${shadows ? "" : "fn _rzLampShadow(i: u32, p: vec3f, n: vec3f) -> f32 { return 1.0; }\nfn _rzLampThickness(i: u32, p: vec3f) -> f32 { return 0.0; }\nfn _rzLampShadowWide(i: u32, p: vec3f, n: vec3f, radius: f32) -> f32 { return 1.0; }"}
 // The DEFAULT bulb, in world units, for a record that names none (word 14):
 // the inverse square is held flat inside it, so the spike beside the lamp is
 // finite. URP's own floor — distance² at least HALF_MIN, 6.1e-5 m² — which at
@@ -565,7 +570,7 @@ fn _rzLightOne(i: u32, p: vec3f, n: vec3f) -> vec3f {
     // Outside a spot's cone the light is scaled by zero: no cookie read.
     if (aim <= 0.0) { return vec3f(0.0); }
   }
-  return rzLightColor(i) * rzLightCookie(i, toLight) * (ndl * falloff * aim * aim);
+  return rzLightColor(i) * rzLightCookie(i, toLight) * (ndl * falloff * aim * aim * _rzLampShadow(i, p, n));
 }
 
 /**

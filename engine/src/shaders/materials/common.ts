@@ -184,6 +184,8 @@ struct LightUniforms {
   /** The cast's rim light (Engine.setRimLight): colour × intensity,
    *  power; then unused. Black is off. */
   rim: array<vec4f, 2>,
+  /** The shadowed spots' view-projections, by tile (Engine LAMP_SHADOWS). */
+  lampVP: array<mat4x4f, 11>,
 };
 
 // Per-material uniforms. Every material binds this layout even if it ignores fields;
@@ -312,13 +314,117 @@ struct ProbeUniforms {
  * the game blurs its character shadow before laying it, and a single tap reads
  * as a stencil.
  */
+/** One tile of the cast + lamp shadow map, as a share of it. */
+// One tile of the map, as a share of it: the map is the stage's cast shadow
+// alone until a lamp first asks for a shadow, and 4 × 3 tiles from then on.
+fn _rzLampTile() -> vec2f { return vec2f(1024.0) / vec2f(textureDimensions(castShadowMap)); }
+
+/**
+ * How much of spot i's light reaches p, 0–1: 1 for a lamp with no shadow tile
+ * (record word 19). A 3×3 comparison filter a texel and a half apart, the
+ * point stepped off its surface along n so a face does not shade itself.
+ */
+fn _rzLampShadow(i: u32, p: vec3f, n: vec3f) -> f32 {
+  let tile = u32(_rzLightVec(i, 4u).w);
+  if (tile == 0u) { return 1.0; }
+  // The bias is in WORLD units, off the surface and toward the lamp: a
+  // perspective map's depth is far from linear, and a fixed step in it is
+  // centimetres beside the lamp and metres at the far wall.
+  let toLamp = normalize(rzLightPos(i) - p);
+  let c = light.lampVP[tile - 1u] * vec4f(p + n * 0.03 + toLamp * 0.05, 1.0);
+  if (c.w <= 0.0) { return 1.0; }
+  let ndc = c.xyz / c.w;
+  if (abs(ndc.x) >= 1.0 || abs(ndc.y) >= 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0) { return 1.0; }
+  let org = vec2f(f32(tile % 4u), f32(tile / 4u));
+  let uv = (org + vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5)) * _rzLampTile();
+  let ts = 1.5 / vec2f(textureDimensions(castShadowMap));
+  let lo = org * _rzLampTile() + ts;
+  let hi = (org + vec2f(1.0)) * _rzLampTile() - ts;
+  let z = ndc.z;
+  var lit = 0.0;
+  lit += textureSampleCompareLevel(castShadowMap, shadowSampler, clamp(uv + vec2f(-1.0, -1.0) * ts, lo, hi), z);
+  lit += textureSampleCompareLevel(castShadowMap, shadowSampler, clamp(uv + vec2f(0.0, -1.0) * ts, lo, hi), z);
+  lit += textureSampleCompareLevel(castShadowMap, shadowSampler, clamp(uv + vec2f(1.0, -1.0) * ts, lo, hi), z);
+  lit += textureSampleCompareLevel(castShadowMap, shadowSampler, clamp(uv + vec2f(-1.0, 0.0) * ts, lo, hi), z);
+  lit += textureSampleCompareLevel(castShadowMap, shadowSampler, clamp(uv, lo, hi), z);
+  lit += textureSampleCompareLevel(castShadowMap, shadowSampler, clamp(uv + vec2f(1.0, 0.0) * ts, lo, hi), z);
+  lit += textureSampleCompareLevel(castShadowMap, shadowSampler, clamp(uv + vec2f(-1.0, 1.0) * ts, lo, hi), z);
+  lit += textureSampleCompareLevel(castShadowMap, shadowSampler, clamp(uv + vec2f(0.0, 1.0) * ts, lo, hi), z);
+  lit += textureSampleCompareLevel(castShadowMap, shadowSampler, clamp(uv + vec2f(1.0, 1.0) * ts, lo, hi), z);
+  return lit / 9.0;
+}
+
+/**
+ * Spot i's shadow at p as a scattering surface receives it: the same map read
+ * over a disc of this radius, world units, so an edge is as soft as the light
+ * travels under the surface. 4 × 4 filtered taps; the point is lifted toward
+ * the lamp with the radius, so a slanted face does not shade itself across it.
+ */
+fn _rzLampShadowWide(i: u32, p: vec3f, n: vec3f, radius: f32) -> f32 {
+  let tile = u32(_rzLightVec(i, 4u).w);
+  if (tile == 0u) { return 1.0; }
+  let m = light.lampVP[tile - 1u];
+  let toLamp = normalize(rzLightPos(i) - p);
+  let q = p + n * 0.03 + toLamp * (0.05 + radius * 0.6);
+  let c = m * vec4f(q, 1.0);
+  if (c.w <= 0.0) { return 1.0; }
+  let ndc = c.xyz / c.w;
+  if (abs(ndc.x) >= 1.0 || abs(ndc.y) >= 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0) { return 1.0; }
+  // the radius in the map: a step of it across the beam, projected
+  let side = normalize(cross(toLamp, select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(toLamp.y) > 0.9)));
+  let c2 = m * vec4f(q + side * radius, 1.0);
+  let org = vec2f(f32(tile % 4u), f32(tile / 4u));
+  let tileSize = _rzLampTile();
+  let r = clamp(length(c2.xy / max(c2.w, 1e-4) - ndc.xy) * 0.5, 0.0, 0.08) * tileSize;
+  let uv = (org + vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5)) * tileSize;
+  let ts = 1.5 / vec2f(textureDimensions(castShadowMap));
+  let lo = org * tileSize + ts;
+  let hi = (org + vec2f(1.0)) * tileSize - ts;
+  var lit = 0.0;
+  for (var y = 0; y < 4; y++) {
+    for (var x = 0; x < 4; x++) {
+      let o = (vec2f(f32(x), f32(y)) - 1.5) / 1.5;
+      lit += textureSampleCompareLevel(castShadowMap, shadowSampler, clamp(uv + o * r, lo, hi), ndc.z);
+    }
+  }
+  return lit / 16.0;
+}
+
+/**
+ * How far inside what spot i lights p lies, in world units along its beam: the
+ * depth between the first surface its map holds and p. Lit's translucency
+ * fades the light a lamp sends through by it, so a wing glows and a head does
+ * not. 0 for a lamp with no shadow tile: nothing is known to be in the way.
+ */
+fn _rzLampThickness(i: u32, p: vec3f) -> f32 {
+  let tile = u32(_rzLightVec(i, 4u).w);
+  if (tile == 0u) { return 0.0; }
+  let m = light.lampVP[tile - 1u];
+  let c = m * vec4f(p, 1.0);
+  if (c.w <= 0.0) { return 0.0; }
+  let ndc = c.xyz / c.w;
+  if (abs(ndc.x) >= 1.0 || abs(ndc.y) >= 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0) { return 0.0; }
+  let org = vec2f(f32(tile % 4u), f32(tile / 4u));
+  let uv = (org + vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5)) * _rzLampTile();
+  let size = vec2f(textureDimensions(castShadowMap));
+  let d = textureLoad(castShadowMap, vec2i(uv * size), 0);
+  // The map's depth is a + b / w, w the distance along the beam (the clip w):
+  // a and b read back out of the view-projection, whose last row is the beam.
+  let beam = vec3f(m[0][3], m[1][3], m[2][3]);
+  let a = dot(vec3f(m[0][2], m[1][2], m[2][2]), beam);
+  let b = m[3][2] - a * m[3][3];
+  return max(c.w - b / min(d - a, -1e-6), 0.0);
+}
+
 fn _rzCastShadow(wp: vec3f) -> f32 {
   if (light.castShadow.w <= 0.0) { return 0.0; }
   let c = light.castVP * vec4f(wp, 1.0);
   let ndc = c.xyz / c.w;
   if (abs(ndc.x) >= 1.0 || abs(ndc.y) >= 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0) { return 0.0; }
-  let uv = vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-  let ts = 1.5 / f32(textureDimensions(castShadowMap).x);
+  // the first tile of the 4 × 3 map (its taps may read a texel of the next
+  // tile at the very edge, where the cast's shadow has long ended)
+  let uv = vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) * _rzLampTile();
+  let ts = 1.5 / vec2f(textureDimensions(castShadowMap));
   var lit = 0.0;
   // 5x5 taps. Straight-line, no loop: Safari on Apple GPU family 9 guards every WGSL loop with a volatile counter.
   lit += textureSampleCompareLevel(castShadowMap, shadowSampler, uv + vec2f(-2.0, -2.0) * ts, ndc.z - 0.001);
@@ -510,7 +616,7 @@ fn rzRoofedCastShadow(wp: vec3f) -> f32 {
   let cover = _rzCastShadow(wp);
   if (cover <= 0.0) { return 0.0; }
   let ndc = (light.castVP * vec4f(wp, 1.0)).xyz;
-  let size = vec2i(textureDimensions(castShadowMap));
+  let size = vec2i(textureDimensions(castShadowMap)) / vec2i(4, 3);
   let px = vec2i(vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) * vec2f(size));
   // The nearest of her over the filter's footprint: a penumbra texel's own
   // depth may be the cleared 1.
@@ -855,4 +961,4 @@ fn rz_dissolve_gap(restPos: vec3f, d: f32) -> f32 {
 // The FSOut struct is NOT in here any more — see commonFsOutWgsl above. Every
 // consumer of this constant appends it immediately, which is where it was.
 export const COMMON_MATERIAL_PRELUDE_WGSL =
-  COMMON_BINDINGS_WGSL + DRAW_LAYERS_WGSL + WORLD_AMBIENT_WGSL + lightsApi(0, 6, "rzDrawLayers()", { binding: 9, sampler: "diffuseSampler" }) + SAMPLE_SHADOW_WGSL + COMMON_VS_WGSL
+  COMMON_BINDINGS_WGSL + DRAW_LAYERS_WGSL + WORLD_AMBIENT_WGSL + lightsApi(0, 6, "rzDrawLayers()", { binding: 9, sampler: "diffuseSampler" }, true) + SAMPLE_SHADOW_WGSL + COMMON_VS_WGSL

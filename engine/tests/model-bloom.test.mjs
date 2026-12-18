@@ -50,7 +50,7 @@ test("setModelHairOverEyes writes the word after bloom, which the over-eyes pass
 
 test("surfaces and outlines write the model's bloom as the mask", () => {
   const slots = src("graph/slots.ts")
-  assert.equal(slots.match(/out\.mask = vec4f\(objectLight\.bloom, 1\.0, _rzSubsurface, out\.color\.a\);/g)?.length, 2)
+  assert.equal(slots.match(/out\.mask = vec4f\(objectLight\.bloom, 1\.0, rz_aux_mark\(\), out\.color\.a\);/g)?.length, 2)
   assert.doesNotMatch(slots, /out\.mask = vec4f\(1\.0,/)
   const outline = src("shaders/passes/outline.ts")
   assert.match(outline, /@group\(1\) @binding\(1\) var<uniform> objectLight: ObjectLight;/)

@@ -294,14 +294,14 @@ ${ID_WRITE}  return out;
   var out: FSOut;
   out.color = vec4f(final_color${LIT}${RIM_ADD}${BURN}, outAlpha);
 ${CAST}${FOG}  out.color = rz_finite(out.color);
-  out.mask = vec4f(objectLight.bloom, 1.0, _rzSubsurface, out.color.a);
+  out.mask = vec4f(objectLight.bloom, 1.0, rz_aux_mark(), out.color.a);
 ${ID_WRITE}  return out;
 `
   }
   return `${ALBEDO}${RIM}  var out: FSOut;
   out.color = vec4f(final_color${LIT}${RIM_ADD}${BURN}, ${alphaBase});
 ${CAST}${FOG}  out.color = rz_finite(out.color);
-  out.mask = vec4f(objectLight.bloom, 1.0, _rzSubsurface, out.color.a);
+  out.mask = vec4f(objectLight.bloom, 1.0, rz_aux_mark(), out.color.a);
 ${ID_WRITE}  return out;
 `
 }

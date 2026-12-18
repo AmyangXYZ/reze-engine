@@ -336,6 +336,15 @@ export function compileGraph(graph: ShaderGraph, opts: CompileOptions = {}): Com
 
   // Peephole canonicalizations — fire only on plain literals (unexposed, unlinked),
   // reproducing the hand-written Safari specializations.
+  // The surface: the output node, read through any `subsurface` or
+  // `ambient_occlusion` on the way (each passes its colour on untouched and
+  // only marks the pixel for its screen-space pass).
+  let surfaceId = out.node
+  for (let hop = 0; hop < 8 && (nodes.get(surfaceId)?.type === "subsurface" || nodes.get(surfaceId)?.type === "ambient_occlusion"); hop++) {
+    const from = incoming.get(`${surfaceId}.color`)
+    if (!from) break
+    surfaceId = from.node
+  }
   const emitExpr = (node: GraphNode, args: Record<string, Resolved>): string => {
     const raw: Record<string, string> = {}
     for (const [k, v] of Object.entries(args)) raw[k] = v.expr
@@ -352,10 +361,11 @@ export function compileGraph(graph: ShaderGraph, opts: CompileOptions = {}): Com
       args.distortion.literal === 0
     )
       return `tex_noise_d2(${raw.vector}, ${raw.scale})`
-    // Lit is the SURFACE only when it is the graph's output: then it shades the
+    // Lit is the SURFACE only when it is the graph's output (or lies straight
+    // under its subsurface): then it shades the
     // lamps' diffuse by its own albedo, as URP does. Mixed in as a layer (a
     // toon look's gloss), the lamps stay the epilogue's, on the whole material.
-    if (node.type === "lit" && node.id !== out.node) return spec(node).emit!(raw).replace(/input\.worldPos, true\)/, "input.worldPos, false)")
+    if (node.type === "lit" && node.id !== surfaceId) return spec(node).emit!(raw).replace(/input\.worldPos, true\)/, "input.worldPos, false)")
     return spec(node).emit!(raw)
   }
 

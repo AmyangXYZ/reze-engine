@@ -1,0 +1,129 @@
+/**
+ * Screen-space ambient occlusion — what a graph's `ambient_occlusion` node asks
+ * for, as Blender's Ambient Occlusion node gives it: how much of the hemisphere
+ * above the surface is open within a distance, cosine-weighted.
+ *
+ * The node cannot read the depth buffer it is being drawn into, so it marks its
+ * pixels (the top bit of the aux target's .b, with its strength beside it) and
+ * this pass darkens exactly those afterwards, by a multiply blend
+ * straight into the HDR resolve. Blender multiplies the base colour by the
+ * node's output; multiplying the lit pixel is the same thing wherever the
+ * surface is diffuse, which is where the node is used.
+ *
+ * The integral is horizon-based (Jimenez et al., "Practical Real-Time Strategies
+ * for Accurate Indirect Occlusion", 2016): for each of a few slices through the
+ * view vector, the highest thing on either side within the distance bounds an
+ * arc, and the visible part of the cosine lobe inside that arc has a closed
+ * form. Fixed slices, no noise: the term is low-frequency, and there is no
+ * temporal filter here to hide a dither.
+ *
+ * Normals are rebuilt from depth (this engine keeps no G-buffer).
+ */
+export const OCCLUSION_WGSL = /* wgsl */ `
+@group(0) @binding(0) var maskTex: texture_2d<f32>;
+@group(0) @binding(1) var depthTex: texture_depth_multisampled_2d;
+// dofU[2] = (projA, projB): the same z-buffer inversion the composite uses.
+@group(0) @binding(2) var<uniform> dofU: array<vec4f, 3>;
+// aoU[0] = (distance in world units, _, _, _); aoU[1] = (tanHalfFov·aspect, tanHalfFov, width, height).
+@group(0) @binding(3) var<uniform> aoU: array<vec4f, 2>;
+
+struct VsOut { @builtin(position) pos: vec4f };
+
+@vertex fn vs(@builtin(vertex_index) i: u32) -> VsOut {
+  let p = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+  var o: VsOut;
+  o.pos = vec4f(p * 2.0 - 1.0, 0.0, 1.0);
+  return o;
+}
+
+fn size() -> vec2i { return vec2i(aoU[1].zw); }
+
+fn linearDepth(c: vec2i) -> f32 {
+  let z = textureLoad(depthTex, c, 0);
+  return clamp(dofU[2].y / (z - dofU[2].x), 0.05, 100000.0);
+}
+
+// View space: x right, y up, z into the screen.
+fn viewPos(c: vec2i) -> vec3f {
+  let d = linearDepth(c);
+  let uv = (vec2f(c) + 0.5) / aoU[1].zw;
+  let ndc = vec2f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+  return vec3f(ndc * aoU[1].xy * d, d);
+}
+
+const PI: f32 = 3.14159265;
+const HALF_PI: f32 = 1.57079633;
+const SLICES: i32 = 8;
+const STEPS: i32 = 8;
+
+@fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+  let c = vec2i(pos.xy);
+  // the mark: aux .b's top bit, then three bits of strength (nodes.ts rz_aux_mark)
+  let mark = u32(textureLoad(maskTex, c, 0).b * 255.0 + 0.5);
+  if (mark < 128u) { discard; }
+  let strength = f32(((mark >> 4u) & 7u) + 1u) / 8.0;
+  let s = size();
+  let P = viewPos(c);
+  let V = normalize(-P);
+  // The normal from depth, each axis from the neighbour nearer in depth, so a
+  // silhouette does not bend it.
+  let Pl = viewPos(max(c - vec2i(1, 0), vec2i(0)));
+  let Pr = viewPos(min(c + vec2i(1, 0), s - 1));
+  let Pu = viewPos(max(c - vec2i(0, 1), vec2i(0)));
+  let Pd = viewPos(min(c + vec2i(0, 1), s - 1));
+  let dx = select(Pr - P, P - Pl, abs(Pl.z - P.z) < abs(Pr.z - P.z));
+  let dy = select(Pd - P, P - Pu, abs(Pu.z - P.z) < abs(Pd.z - P.z));
+  var N = normalize(cross(dy, dx));
+  if (dot(N, V) < 0.0) { N = -N; }
+
+  let R = aoU[0].x;
+  // the distance as pixels at this depth, kept to a quarter of the frame
+  let radiusPx = min(R / (aoU[1].y * P.z) * aoU[1].w * 0.5, aoU[1].w * 0.25);
+  if (radiusPx < 1.0) { discard; }
+
+  var vis = 0.0;
+  for (var k = 0; k < SLICES; k++) {
+    let phi = PI * (f32(k) + 0.5) / f32(SLICES);
+    let dir2 = vec2f(cos(phi), sin(phi));
+    let dir3 = vec3f(dir2, 0.0);
+    let ortho = dir3 - dot(dir3, V) * V;
+    let axis = normalize(cross(dir3, V));
+    let projN = N - axis * dot(N, axis);
+    let projLen = length(projN);
+    if (projLen < 1e-4) { continue; }
+    let cosN = clamp(dot(projN, V) / projLen, -1.0, 1.0);
+    let n = sign(dot(ortho, projN)) * acos(cosN);
+    // each side's horizon starts at the surface's own tangent plane
+    var hc = vec2f(cos(n - HALF_PI), cos(n + HALF_PI));
+    let low = hc;
+    for (var i = 0; i < STEPS; i++) {
+      let t = f32(i + 1) / f32(STEPS);
+      let px = max(t * t * radiusPx, f32(i + 1));
+      // screen y runs down, view y up
+      let off = vec2f(dir2.x, -dir2.y) * px;
+      for (var side = 0; side < 2; side++) {
+        let tc = c + vec2i(round(select(off, -off, side == 0)));
+        if (tc.x < 0 || tc.y < 0 || tc.x >= s.x || tc.y >= s.y) { continue; }
+        let d = viewPos(tc) - P;
+        let len = length(d);
+        // past the distance a thing does not count; it fades out toward it
+        let fall = saturate(1.0 - (len * len) / (R * R));
+        let h = mix(low[side], dot(d / max(len, 1e-5), V), fall);
+        hc[side] = max(hc[side], h);
+      }
+    }
+    let h0 = n + max(-acos(clamp(hc.x, -1.0, 1.0)) - n, -HALF_PI);
+    let h1 = n + min(acos(clamp(hc.y, -1.0, 1.0)) - n, HALF_PI);
+    let sinN = sin(n);
+    vis += projLen * 0.25 * ((cosN + 2.0 * h0 * sinN - cos(2.0 * h0 - n)) + (cosN + 2.0 * h1 * sinN - cos(2.0 * h1 - n)));
+  }
+  // CALIBRATED against EEVEE's own Ambient Occlusion node (a render of the
+  // node alone, per material, means and darkest tenths): a depth buffer is a
+  // solid heightfield, where EEVEE takes what it finds for thin and lets most
+  // of the sky back in behind it, so its answer is this one's fourth root.
+  let open = pow(saturate(vis / f32(SLICES)), 0.25);
+  // as a Mix node's Multiply at this factor: 1 − f + f·AO
+  let ao = 1.0 - strength + strength * open;
+  return vec4f(ao, ao, ao, 1.0);
+}
+`

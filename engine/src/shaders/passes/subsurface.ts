@@ -68,7 +68,12 @@ fn viewPos(c: vec2i, d: f32) -> vec3f {
   return vec3f(ndc * sssU[1].xy * d, d);
 }
 
-fn skin(c: vec2i) -> f32 { return textureLoad(maskTex, c, 0).b; }
+// The strength out of .b's bits (nodes.ts rz_aux_mark): the low seven where
+// the pixel asks for no occlusion, the low four where it does.
+fn skin(c: vec2i) -> f32 {
+  let b = u32(textureLoad(maskTex, c, 0).b * 255.0 + 0.5);
+  return select(f32(b) / 127.0, f32(b & 15u) / 15.0, b >= 128u);
+}
 
 // A colour a blur may take in: every channel finite. Read off the exponent bits, because a
 // fast-math compiler may fold x != x away. Without this one NaN or Inf beside the skin, from

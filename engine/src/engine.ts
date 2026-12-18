@@ -141,6 +141,7 @@ import {
   EFFECT_TRAIL_SAMPLES,
 } from "./shaders/passes/composite"
 import { SUBSURFACE_WGSL, SSS_SPIKE } from "./shaders/passes/subsurface"
+import { OCCLUSION_WGSL } from "./shaders/passes/occlusion"
 import { EFFECT_SUBJECTS_ALL } from "./shaders/cast-layout"
 import {
   buildParticleComputeShader,
@@ -515,6 +516,13 @@ const HEAD_BONE = "頭"
 /** Around the head bone in model units: the face, the hair over it and the
  *  neck it shadows, on a figure about 20 tall. */
 const SHADOW_HEAD_RADIUS = 3
+/** How many spot lamps can cast a shadow at once: the tiles of the lamp map
+ *  after the stage's cast shadow, which keeps the first. */
+export const LAMP_SHADOWS = 11
+/** A tile of the lamp map, in texels. The map is 4 × 3 of them. */
+const LAMP_SHADOW_TILE = 1024
+/** Where the lamps' view-projections start in the light uniforms (floats). */
+const LAMP_VP_AT = 120
 /** Scratch for the per-frame camera-to-model-space hand-off to the eyes. */
 const _gazeScratch = new Vec3(0, 0, 0)
 
@@ -2217,6 +2225,12 @@ export type SceneLight = {
    */
   specular?: boolean
   /**
+   * true: a SPOT casts shadows, from a map drawn through its cone each frame.
+   * The first LAMP_SHADOWS spots that ask get one; the rest light as before.
+   * Points and tubes cast none.
+   */
+  shadow?: boolean
+  /**
    * A TUBE: the lamp is the segment position ± this half-axis (engine units)
    * rather than a point — a neon strip, a glowing line. Its light is the
    * segment's and its highlight a band along it; `near` is the tube's radius,
@@ -2361,7 +2375,7 @@ export class Engine {
   // through lightDataWords — never through a float.
   // …and the rim light at [112..119]: colour × intensity, power; then
   // four unused — see writeRimLight.
-  private lightData = new Float32Array(120)
+  private lightData = new Float32Array(LAMP_VP_AT + LAMP_SHADOWS * 16)
   private rimLight: RimLightOptions = { ...DEFAULT_RIM_LIGHT_OPTIONS, color: new Vec3(1, 1, 1) }
   private lightDataWords = new Uint32Array(this.lightData.buffer)
   private sunLayers = ALL_LAYERS
@@ -2371,6 +2385,13 @@ export class Engine {
   private castShadowVPBuffer!: GPUBuffer
   private castShadowBundle: GPURenderBundle | null = null
   private castShadowCleared = false
+  /** A spot's shadow: one view-projection, one bundle a tile; which document
+   *  lamp holds each tile (setLights), and how many were drawn last frame. */
+  private lampShadowVPBuffers: GPUBuffer[] = []
+  private lampShadowBundles: GPURenderBundle[] = []
+  private lampShadowLamps: number[] = []
+  private lampShadowsDrawn = 0
+  private readonly lampShadowVP = new Float32Array(16)
   private readonly castSphereScratch = new Float32Array(4)
   private lightCount = 0
   private resizeObserver: ResizeObserver | null = null
@@ -3289,6 +3310,13 @@ export class Engine {
   private sssUniformX: GPUBuffer | null = null
   private sssUniformY: GPUBuffer | null = null
   private readonly sssUniformData = new Float32Array(8)
+  // Screen-space ambient occlusion (passes/occlusion.ts), for the pixels a
+  // graph's `ambient_occlusion` node marked.
+  private aoPipeline: GPURenderPipeline | null = null
+  private aoUniform: GPUBuffer | null = null
+  private aoBindGroup: GPUBindGroup | null = null
+  private aoBindKey: GPUTextureView | null = null
+  private aoDistance = 12.5
   // Model pipelines' descriptors, and the single-sided twins built from them —
   // one per pipeline per view (see sidedPipeline).
   private readonly pipelineDescs = new WeakMap<GPURenderPipeline, GPURenderPipelineDescriptor>()
@@ -8313,6 +8341,82 @@ fn neutral(color: vec3f) -> vec3f {
     return false
   }
 
+  /** Whether any installed style group routes through an `ambient_occlusion`
+   *  node — the pass, and the depth it reads, cost nothing otherwise. */
+  private occlusionInUse(): boolean {
+    for (const inst of this.modelInstances.values()) {
+      for (const g of inst.styleGroups.values()) {
+        if (g.group.materials.length && g.group.graph.nodes.some((n) => n.type === "ambient_occlusion")) return true
+      }
+    }
+    return false
+  }
+
+  /** How far the `ambient_occlusion` node looks for what closes a surface in,
+   *  in engine units. 12.5 by default: a metre, Blender's own default. */
+  setOcclusionDistance(distance: number): void {
+    if (Number.isFinite(distance) && distance > 0) this.aoDistance = distance
+  }
+
+  /** The `ambient_occlusion` node's pass: the marked pixels (aux .b's top half)
+   *  multiplied in the HDR resolve by how open they are. See passes/occlusion.ts. */
+  private renderOcclusion(encoder: GPUCommandEncoder): void {
+    if (!this.device || !this.occlusionInUse()) return
+    if (!this.hdrResolveTexture || !this.maskResolveView || !this.depthReadView || !this.dofUniformBuffer) return
+    if (!this.aoPipeline) {
+      const module = this.device.createShaderModule({ label: "ambient occlusion", code: OCCLUSION_WGSL })
+      this.aoPipeline = this.device.createRenderPipeline({
+        label: "ambient occlusion",
+        layout: "auto",
+        vertex: { module, entryPoint: "vs" },
+        fragment: {
+          module,
+          entryPoint: "fs",
+          targets: [
+            {
+              format: this.hdrFormat,
+              // the pixel × its openness
+              blend: {
+                color: { srcFactor: "dst", dstFactor: "zero", operation: "add" },
+                alpha: { srcFactor: "zero", dstFactor: "one", operation: "add" },
+              },
+            },
+          ],
+        },
+        primitive: { topology: "triangle-list" },
+      })
+      this.aoBindGroup = null
+    }
+    if (!this.aoUniform) this.aoUniform = this.device.createBuffer({ label: "ambient occlusion uniforms", size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
+    if (!this.aoBindGroup || this.aoBindKey !== this.depthReadView) {
+      this.aoBindGroup = this.device.createBindGroup({
+        label: "ambient occlusion",
+        layout: this.aoPipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: this.maskResolveView },
+          { binding: 1, resource: this.depthReadView },
+          { binding: 2, resource: { buffer: this.dofUniformBuffer } },
+          { binding: 3, resource: { buffer: this.aoUniform } },
+        ],
+      })
+      this.aoBindKey = this.depthReadView
+    }
+    const tanY = Math.tan(this.camera.fov * 0.5)
+    this.device.queue.writeBuffer(
+      this.aoUniform,
+      0,
+      new Float32Array([this.aoDistance, 0, 0, 0, tanY * this.camera.aspect, tanY, this.hdrResolveTexture.width, this.hdrResolveTexture.height]),
+    )
+    const pass = encoder.beginRenderPass({
+      label: "ambient occlusion",
+      colorAttachments: [{ view: this.hdrResolveTexture.createView(), loadOp: "load", storeOp: "store" }],
+    })
+    pass.setPipeline(this.aoPipeline)
+    pass.setBindGroup(0, this.aoBindGroup)
+    pass.draw(3)
+    pass.end()
+  }
+
   /**
    * ray-mmd's skin scattering: a horizontal then a vertical depth-aware blur of
    * the pixels the scene pass marked as skin (aux .b), the second written back
@@ -9490,7 +9594,7 @@ fn neutral(color: vec3f) -> vec3f {
     // Motion blur is a fourth: its velocity pass tests against this depth and
     // its gather rebuilds the camera's motion from it.
     const depthRead =
-      this.depthOfField.enabled || this.aovCapture || this.effects.some((e) => e.hasForeground && this.effectWorks(e)) || this.subsurfaceInUse() || this.motionBlur !== null
+      this.depthOfField.enabled || this.aovCapture || this.effects.some((e) => e.hasForeground && this.effectWorks(e)) || this.subsurfaceInUse() || this.occlusionInUse() || this.motionBlur !== null
     this.renderPassDescriptor.depthStencilAttachment!.depthStoreOp = depthRead ? "store" : "discard"
     if (depthRead) this.writeDepthOfFieldUniforms()
     // The id attachment, on exactly the same terms as the depth above it.
@@ -10661,18 +10765,20 @@ fn neutral(color: vec3f) -> vec3f {
     // in it, from the stage's own direction. Always allocated so every material
     // bind group and every instance's shadow bind group stays one shape; drawn
     // only while a stage asks for it.
-    this.castShadowTexture = this.device.createTexture({
-      label: "stage cast shadow map",
-      size: [1024, 1024],
-      format: Engine.SHADOW_DEPTH_FORMAT,
-      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
-    })
+    this.castShadowTexture = this.createCastShadowMap()
     this.castShadowView = this.castShadowTexture.createView()
     this.castShadowVPBuffer = this.device.createBuffer({
       label: "stage cast shadow view-projection",
       size: 64,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     })
+    this.lampShadowVPBuffers = Array.from({ length: LAMP_SHADOWS }, (_, k) =>
+      this.device.createBuffer({
+        label: `lamp shadow ${k} view-projection`,
+        size: 64,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      }),
+    )
 
     // One-shot bake of Blender EEVEE's combined BRDF LUT (DFG + LTC packed rgba8unorm).
     this.bakeGroundNoise()
@@ -12913,7 +13019,7 @@ fn neutral(color: vec3f) -> vec3f {
   private setupLighting() {
     this.lightUniformBuffer = this.device.createBuffer({
       label: "light uniforms",
-      size: 120 * 4, // ambient (4) + 4 lights x 2 vec4 (32) + irradiance SH 9 x vec4 (36) + fog 4 x vec4 (16) + cast shadow (4 + 16) + layers (4) + rim (8)
+      size: (LAMP_VP_AT + LAMP_SHADOWS * 16) * 4, // the spots' shadow view-projections after: ambient (4) + 4 lights x 2 vec4 (32) + irradiance SH 9 x vec4 (36) + fog 4 x vec4 (16) + cast shadow (4 + 16) + layers (4) + rim (8)
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     })
     this.lightData.fill(0)
@@ -13398,6 +13504,35 @@ fn neutral(color: vec3f) -> vec3f {
     return out
   }
 
+  /** The stage's cast shadow map, one tile; or, once a lamp has asked for a
+   *  shadow (lampShadowsWide), 4 × 3 of them: the cast's in the first, a spot
+   *  lamp's in each of the rest (LAMP_SHADOWS). The shaders read which from
+   *  its size (_rzLampTile). */
+  private lampShadowsWide = false
+  private createCastShadowMap(): GPUTexture {
+    const [w, h] = this.lampShadowsWide ? [4, 3] : [1, 1]
+    return this.device.createTexture({
+      label: "stage cast shadow + lamp shadow map",
+      size: [LAMP_SHADOW_TILE * w, LAMP_SHADOW_TILE * h],
+      format: Engine.SHADOW_DEPTH_FORMAT,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    })
+  }
+
+  /** The first shadowed lamp: the map grows to hold the lamps' tiles. A scene
+   *  without one never pays for them. The old map retires with the skies, once
+   *  a frame has been drawn on bind groups that no longer name it. */
+  private widenCastShadowMap() {
+    if (this.lampShadowsWide) return
+    this.lampShadowsWide = true
+    if (!this.device || !this.castShadowTexture) return
+    this.retiredSkies.push(this.castShadowTexture)
+    this.castShadowTexture = this.createCastShadowMap()
+    this.castShadowView = this.castShadowTexture.createView()
+    this.releasePreview()
+    this.worldBindingsDirty = true
+  }
+
   /** Returns whether it actually rebuilt — see rebuildCompositeBindGroup. */
   private rebuildPerFrameBindGroups(): boolean {
     // EVERY resource, not just the layout. This runs twice: once at init, where
@@ -13638,6 +13773,55 @@ fn neutral(color: vec3f) -> vec3f {
     u[90] = opts?.color.z ?? 1
     u[91] = 0 // lit per frame by updateCastShadowVP, once there is a cast to fit
     this.updateLightBuffer()
+  }
+
+  /**
+   * The shadowed spots' view-projections for this frame, from their records
+   * as stored (a lamp on a bone has moved): a perspective through the cone,
+   * its depth range fitted to what is drawn. Returns how many tiles to draw.
+   */
+  private updateLampShadowVPs(): number {
+    const lamps = this.lampShadowLamps
+    if (!lamps.length || !this.device) return 0
+    // What can cast or receive: every drawn model's bounding sphere.
+    let minX = Infinity, minY = Infinity, minZ = Infinity, maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity
+    for (const inst of this.modelInstances.values()) {
+      if (!inst.model.drawn) continue
+      const s = this.castSphereScratch
+      this.writeCullSphere(inst, s, 0)
+      if (!(s[3] < 1e6)) continue
+      minX = Math.min(minX, s[0] - s[3]); maxX = Math.max(maxX, s[0] + s[3])
+      minY = Math.min(minY, s[1] - s[3]); maxY = Math.max(maxY, s[1] + s[3])
+      minZ = Math.min(minZ, s[2] - s[3]); maxZ = Math.max(maxZ, s[2] + s[3])
+    }
+    if (!(minX <= maxX)) return 0
+    const cx = (minX + maxX) / 2, cy = (minY + maxY) / 2, cz = (minZ + maxZ) / 2
+    const r = Math.hypot(maxX - minX, maxY - minY, maxZ - minZ) / 2
+    const d = this.lightsData
+    const vp = this.lampShadowVP
+    const view = new Float32Array(16), proj = new Float32Array(16)
+    for (let k = 0; k < lamps.length; k++) {
+      const b = LIGHT_HEADER + lamps[k] * LIGHT_STRIDE
+      const px = d[b], py = d[b + 1], pz = d[b + 2]
+      const ax = d[b + 8], ay = d[b + 9], az = d[b + 10]
+      const dist = Math.hypot(cx - px, cy - py, cz - pz)
+      const far = Math.max(Math.min(dist + r, d[b + 3]), 1)
+      // never nearer than half a unit: the depth is 16 bits of 1/z, and a
+      // near plane at the bulb would spend them all in front of the figure
+      const near = Math.min(Math.max(dist - r, far / 500, 0.5), far / 2)
+      // the whole cone and a little past it, so the filter has texels at its edge
+      const fov = Math.min(2 * Math.acos(Math.min(Math.max(d[b + 11], -1), 1)) * 1.06, Math.PI * 0.94)
+      const upY = Math.abs(ay) > 0.99 ? 0 : 1
+      Mat4.lookAtInto(view, px, py, pz, px + ax, py + ay, pz + az, 0, upY, 1 - upY)
+      Mat4.perspectiveInto(proj, fov, 1, near, far)
+      for (let c = 0; c < 4; c++)
+        for (let rw = 0; rw < 4; rw++)
+          vp[c * 4 + rw] = proj[rw] * view[c * 4] + proj[4 + rw] * view[c * 4 + 1] + proj[8 + rw] * view[c * 4 + 2] + proj[12 + rw] * view[c * 4 + 3]
+      this.device.queue.writeBuffer(this.lampShadowVPBuffers[k], 0, vp)
+      this.lightData.set(vp, LAMP_VP_AT + k * 16)
+    }
+    this.updateLightBuffer()
+    return lamps.length
   }
 
   /** Fit the cast map to this frame's cast; false when there is nothing to draw. */
@@ -13991,6 +14175,7 @@ fn neutral(color: vec3f) -> vec3f {
     // and a trap on the CPU: the first future path that uploads lightsData
     // whole would silently switch every light off. Effects' slots are likewise
     // untouched — they are rewritten per frame by their own compute.
+    const shadowed: number[] = []
     for (let i = 0; i < list.length; i++) {
       const l = list[i]
       const b = LIGHT_HEADER + i * LIGHT_STRIDE
@@ -14037,8 +14222,13 @@ fn neutral(color: vec3f) -> vec3f {
       this.lightsData[b + 16] = tube ? tube.x : 0
       this.lightsData[b + 17] = tube ? tube.y : 0
       this.lightsData[b + 18] = tube ? tube.z : 0
-      this.lightsData[b + 19] = 0
+      // Its shadow tile + 1, 0 for none: the first LAMP_SHADOWS spots that ask.
+      const casts = l.shadow === true && len > 0 && !tube && shadowed.length < LAMP_SHADOWS
+      if (casts) shadowed.push(i)
+      this.lightsData[b + 19] = casts ? shadowed.length : 0
     }
+    this.lampShadowLamps = shadowed
+    if (shadowed.length > 0) this.widenCastShadowMap()
     // Which kinds the shading has to carry (updateLampKinds), from the records.
     const kinds = { tubes: false, cookies: false, spots: false }
     for (let i = 0; i < list.length; i++) {
@@ -17236,6 +17426,18 @@ fn neutral(color: vec3f) -> vec3f {
       if (!inst.isStage && !inst.isPlane && !inst.isProp) this.drawInstanceShadow(cast, inst, SHADOW_CASCADES.length)
     })
     this.castShadowBundle = cast.finish({ label: "stage cast shadow pass" })
+    // Everything, once a lamp's tile: whatever stands in a spot's cone shades
+    // what is behind it.
+    this.lampShadowBundles = Array.from({ length: LAMP_SHADOWS }, (_, k) => {
+      const lamp = this.device.createRenderBundleEncoder({
+        label: `lamp shadow pass ${k}`,
+        colorFormats: [],
+        depthStencilFormat: Engine.SHADOW_DEPTH_FORMAT,
+      })
+      lamp.setPipeline(this.shadowDepthPipeline)
+      this.forEachInstance((inst) => this.drawInstanceShadow(lamp, inst, SHADOW_CASCADES.length + 1 + k, true))
+      return lamp.finish({ label: `lamp shadow pass ${k}` })
+    })
     this.bundleRecords++
   }
 
@@ -17752,7 +17954,8 @@ fn neutral(color: vec3f) -> vec3f {
         ],
       }),
     )
-    // …and one more past the cascades, for the cast's shadow on a stage.
+    // …one more past the cascades, for the cast's shadow on a stage, and one a
+    // lamp's shadow tile after that.
     shadowBindGroups.push(
       this.device.createBindGroup({
         label: `${name}: shadow bind, stage cast shadow`,
@@ -17765,6 +17968,19 @@ fn neutral(color: vec3f) -> vec3f {
         ],
       }),
     )
+    for (let k = 0; k < LAMP_SHADOWS; k++)
+      shadowBindGroups.push(
+        this.device.createBindGroup({
+          label: `${name}: shadow bind, lamp shadow ${k}`,
+          layout: this.shadowDepthPipeline.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: this.lampShadowVPBuffers[k] } },
+            { binding: 1, resource: { buffer: skinMatrixBuffer } },
+            { binding: 2, resource: this.materialSampler },
+            { binding: 3, resource: { buffer: lightBuffer } },
+          ],
+        }),
+      )
     const mainPerInstanceBindGroup = this.perInstanceBindGroup(name, skinMatrixBuffer, lightBuffer)
 
     const pickPerInstanceBindGroup = this.device.createBindGroup({
@@ -20382,14 +20598,28 @@ fn neutral(color: vec3f) -> vec3f {
       // The cast's shadow on a stage: drawn while a stage asks for it and has a
       // cast to shade it with; cleared once when it stops, then left alone.
       const castOn = this.updateCastShadowVP(stage)
-      if (castOn || !this.castShadowCleared) {
+      const lamps = this.updateLampShadowVPs()
+      if (castOn || lamps > 0 || this.lampShadowsDrawn > 0 || !this.castShadowCleared) {
+        // The whole map is cleared here; the cast's shadow takes the first tile.
         const cp = encoder.beginRenderPass({
           colorAttachments: [],
           depthStencilAttachment: { view: this.castShadowView, depthClearValue: 1.0, depthLoadOp: "clear", depthStoreOp: "store" },
         })
+        cp.setViewport(0, 0, LAMP_SHADOW_TILE, LAMP_SHADOW_TILE, 0, 1)
         if (castOn && this.castShadowBundle) cp.executeBundles([this.castShadowBundle])
         cp.end()
-        this.castShadowCleared = !castOn
+        for (let k = 0; k < lamps; k++) {
+          const lp = encoder.beginRenderPass({
+            colorAttachments: [],
+            depthStencilAttachment: { view: this.castShadowView, depthClearValue: 1.0, depthLoadOp: "load", depthStoreOp: "store" },
+          })
+          const tile = k + 1
+          lp.setViewport((tile % 4) * LAMP_SHADOW_TILE, Math.floor(tile / 4) * LAMP_SHADOW_TILE, LAMP_SHADOW_TILE, LAMP_SHADOW_TILE, 0, 1)
+          if (this.lampShadowBundles[k]) lp.executeBundles([this.lampShadowBundles[k]])
+          lp.end()
+        }
+        this.lampShadowsDrawn = lamps
+        this.castShadowCleared = !castOn && lamps === 0
       }
       this.shadowMapPopulated = hasModels || !!this.nativeStage
     }
@@ -20503,6 +20733,7 @@ fn neutral(color: vec3f) -> vec3f {
     pass.end()
     // Skin scattering, on the resolved scene and before anything reads it:
     // bloom should bleed the scattered skin, not the raw one.
+    this.renderOcclusion(encoder)
     this.renderSubsurface(encoder)
     // Motion blur, on the finished scene and before bloom, so a streak blooms
     // as a camera's would.
@@ -20573,7 +20804,7 @@ fn neutral(color: vec3f) -> vec3f {
     this.updateStats(wallDelta * 1000)
   }
 
-  private drawInstanceShadow(sp: GPURenderPassEncoder | GPURenderBundleEncoder, inst: ModelInstance, cascade: number): void {
+  private drawInstanceShadow(sp: GPURenderPassEncoder | GPURenderBundleEncoder, inst: ModelInstance, cascade: number, whole = false): void {
     sp.setBindGroup(0, inst.shadowBindGroups[cascade])
     sp.setVertexBuffer(0, inst.vertexBuffer)
     sp.setVertexBuffer(1, inst.jointsBuffer)
@@ -20581,7 +20812,9 @@ fn neutral(color: vec3f) -> vec3f {
     sp.setIndexBuffer(inst.indexBuffer, "uint32")
     for (const draw of inst.shadowDrawCalls) {
       sp.setBindGroup(1, draw.bindGroup)
-      this.issueDraw(sp, draw, "shadow")
+      // `whole`: a lamp's tile. The shadow cull is the SUN's volume, which a
+      // lamp's cone need not lie in; its own frustum clips the draw instead.
+      this.issueDraw(sp, draw, whole ? "probe" : "shadow")
     }
   }
 

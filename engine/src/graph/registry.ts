@@ -758,6 +758,20 @@ export const NODE_REGISTRY: Record<string, NodeSpec> = {
       /** 1: the lamps' and sun's highlights rise toward white at grazing
        *  (Schlick), as Blender's Principled; 0 is URP's fixed reflectance. */
       fresnel: F(0),
+      /** Principled's sheen, as weight × tint: a soft layer strongest at the
+       *  edges, lit by all the surface receives, which dims what is under it
+       *  by what it takes. Blender's own curve, measured. */
+      sheen: C([0, 0, 0]),
+      /** That layer's roughness, Blender's Sheen Roughness (0.5 its default). */
+      sheen_roughness: F(0.5),
+      /** Scatter under the surface, Principled's Subsurface Radius: how far
+       *  light travels inside per channel (skin's is red furthest). It wraps
+       *  the light past the terminator and softens a lamp's shadow over its
+       *  reach, so shadows on skin and hair fall off warm and soft. */
+      subsurface_radius: C([0, 0, 0]),
+      /** That radius's unit in world units: Principled's Subsurface Scale
+       *  (metres there, 12.5 of this engine's units to the metre). */
+      subsurface_scale: F(1),
       normal: { type: "vector", contextDefault: "n" },
       /** Its whole result scaled — lamps, reflections and glow alike, as a game
        *  stage's last multiply (SimSceneTint) scales it. Inside the node rather
@@ -769,7 +783,7 @@ export const NODE_REGISTRY: Record<string, NodeSpec> = {
     outputSelect: { color: ".rgb", alpha: ".a" },
     emit: (a) => {
       const call =
-        `urp_lit(${a.base_color}, ${a.metallic}, ${a.smoothness}, ${a.specular}, ${a.occlusion}, ${a.emission}, ${a.alpha}, ${a.fresnel}, ` +
+        `urp_lit(${a.base_color}, ${a.metallic}, ${a.smoothness}, ${a.specular}, ${a.occlusion}, ${a.emission}, ${a.alpha}, ${a.fresnel}, ${a.sheen}, ${a.sheen_roughness}, ${a.subsurface_radius}, ${a.subsurface_scale}, ` +
         `${a.normal}, l, v, sun, amb, shadow, input.worldPos, true)`
       return a.tint === "vec3f(1.0)" ? call : `(${call} * vec4f(${a.tint}, 1.0))`
     },
@@ -1055,6 +1069,19 @@ export const NODE_REGISTRY: Record<string, NodeSpec> = {
    * red furthest, never across a depth step. Strength scales the width; 1 is
    * ray-mmd's skin, up to 4. It has to lie on the path to the output to take effect.
    */
+  /**
+   * Blender's Ambient Occlusion node, as a pass-through: the colour goes on
+   * unchanged and the pixel is darkened afterwards by how closed in it is
+   * (a screen-space pass; Engine.setOcclusionDistance is its reach). It has
+   * to lie on the path to the output to take effect.
+   */
+  ambient_occlusion: {
+    /** strength: how much of the occlusion is laid in, as the Factor of the
+     *  Mix (Multiply) a Blender graph puts the node's AO through. */
+    inputs: { color: C([1, 1, 1], true), strength: F(1) },
+    outputs: { color: "color" },
+    emit: (a) => `rz_occlusion(${a.strength}, ${a.color})`,
+  },
   subsurface: {
     inputs: { color: C([1, 1, 1], true), strength: F(1) },
     outputs: { color: "color" },
@@ -1085,6 +1112,14 @@ export const NODE_REGISTRY: Record<string, NodeSpec> = {
     inputs: { strength: F(0.1), height: F(0, true), normal: V([0, 0, 0], true) },
     outputs: { vector: "vector" },
     emit: (a) => `bump_lh(${a.strength}, ${a.height}, ${a.normal}, input.worldPos)`,
+  },
+  // Blender's Bump node as Blender works it: height × distance is how far
+  // the surface is raised, in world units, and strength mixes the normal
+  // toward the bumped one. Use it for a graph brought over from Blender.
+  "bump/distance": {
+    inputs: { strength: F(1), distance: F(1), height: F(0, true), normal: V([0, 0, 0], true) },
+    outputs: { vector: "vector" },
+    emit: (a) => `bump_distance(${a.strength}, ${a.distance}, ${a.height}, ${a.normal}, input.worldPos)`,
   },
   // Its strength is a SLOPE, not a screen effect — see bump_world. Use it for
   // anything whose detail belongs to the surface rather than to the frame:
