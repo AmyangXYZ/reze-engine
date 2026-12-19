@@ -141,7 +141,7 @@ import {
   EFFECT_TRAIL_SAMPLES,
 } from "./shaders/passes/composite"
 import { SUBSURFACE_WGSL, SSS_SPIKE } from "./shaders/passes/subsurface"
-import { OCCLUSION_WGSL } from "./shaders/passes/occlusion"
+import { OCCLUSION_APPLY_WGSL, OCCLUSION_BLUR_WGSL, OCCLUSION_SURFACE_FORMAT, OCCLUSION_WGSL, occlusionSurfaceWgsl } from "./shaders/passes/occlusion"
 import { EFFECT_SUBJECTS_ALL } from "./shaders/cast-layout"
 import {
   buildParticleComputeShader,
@@ -3335,6 +3335,25 @@ export class Engine {
   private aoUniform: GPUBuffer | null = null
   private aoBindGroup: GPUBindGroup | null = null
   private aoBindKey: GPUTextureView | null = null
+  /** Step 1's pipeline: the models' smooth normals and depth (built at init,
+   *  on the main layout, with the single-sided twins every surface draw has). */
+  private aoSurfacePipeline!: GPURenderPipeline
+  private aoBlurPipelines: [GPURenderPipeline, GPURenderPipeline] | null = null
+  private aoApplyPipeline: GPURenderPipeline | null = null
+  /** The pass's own targets, at the frame's size: surfaces and their depth,
+   *  and the two the openness is measured into and blurred between. */
+  private aoTargets: {
+    width: number
+    height: number
+    surface: GPUTexture
+    surfaceView: GPUTextureView
+    depth: GPUTexture
+    depthView: GPUTextureView
+    open: [GPUTexture, GPUTexture]
+    openViews: [GPUTextureView, GPUTextureView]
+  } | null = null
+  private aoBlurGroups: [GPUBindGroup, GPUBindGroup] | null = null
+  private aoApplyGroup: GPUBindGroup | null = null
   private ambientOcclusion: AmbientOcclusionOptions = { ...DEFAULT_AMBIENT_OCCLUSION_OPTIONS }
   // Model pipelines' descriptors, and the single-sided twins built from them —
   // one per pipeline per view (see sidedPipeline).
@@ -8384,45 +8403,105 @@ fn neutral(color: vec3f) -> vec3f {
     return { ...this.ambientOcclusion }
   }
 
-  /** The occlusion pass: the model pixels that take it (aux .b's low bit)
-   *  multiplied in the HDR resolve by how open they are. See passes/occlusion.ts. */
+  /** The occlusion pass's targets, rebuilt when the frame's size changes. */
+  private occlusionTargets(width: number, height: number): NonNullable<Engine["aoTargets"]> {
+    const have = this.aoTargets
+    if (have && have.width === width && have.height === height) return have
+    if (have) {
+      have.surface.destroy()
+      have.depth.destroy()
+      have.open[0].destroy()
+      have.open[1].destroy()
+    }
+    const usage = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING
+    const surface = this.device.createTexture({ label: "occlusion surfaces", size: [width, height], format: OCCLUSION_SURFACE_FORMAT, usage })
+    const depth = this.device.createTexture({ label: "occlusion surfaces depth", size: [width, height], format: "depth24plus", usage: GPUTextureUsage.RENDER_ATTACHMENT })
+    // Half the frame, rounded up: the texel at (x, y) answers for pixel (2x, 2y).
+    const half = [Math.ceil(width / 2), Math.ceil(height / 2)]
+    const open: [GPUTexture, GPUTexture] = [
+      this.device.createTexture({ label: "occlusion openness", size: half, format: "r8unorm", usage }),
+      this.device.createTexture({ label: "occlusion openness (blur)", size: half, format: "r8unorm", usage }),
+    ]
+    this.aoTargets = {
+      width,
+      height,
+      surface,
+      surfaceView: surface.createView(),
+      depth,
+      depthView: depth.createView(),
+      open,
+      openViews: [open[0].createView(), open[1].createView()],
+    }
+    this.aoBindGroup = null
+    return this.aoTargets
+  }
+
+  /**
+   * Ambient occlusion, in the four steps passes/occlusion.ts lays out: the
+   * models' smooth normals, the integral, a blur that keeps to the surface,
+   * and the model pixels of the HDR resolve times the result.
+   */
   private renderOcclusion(encoder: GPUCommandEncoder): void {
     if (!this.device || !this.occlusionInUse()) return
-    if (!this.hdrResolveTexture || !this.maskResolveView || !this.depthReadView || !this.dofUniformBuffer) return
-    if (!this.aoPipeline) {
-      const module = this.device.createShaderModule({ label: "ambient occlusion", code: OCCLUSION_WGSL })
-      this.aoPipeline = this.device.createRenderPipeline({
-        label: "ambient occlusion",
+    if (!this.hdrResolveTexture || !this.maskResolveView || !this.depthReadView || !this.dofUniformBuffer || !this.aoSurfacePipeline) return
+    const fullscreen = (label: string, code: string, format: GPUTextureFormat, blend?: GPUBlendState, constants?: Record<string, number>) => {
+      const module = this.device.createShaderModule({ label, code })
+      return this.device.createRenderPipeline({
+        label,
         layout: "auto",
         vertex: { module, entryPoint: "vs" },
-        fragment: {
-          module,
-          entryPoint: "fs",
-          targets: [
-            {
-              format: this.hdrFormat,
-              // the pixel × its openness
-              blend: {
-                color: { srcFactor: "dst", dstFactor: "zero", operation: "add" },
-                alpha: { srcFactor: "zero", dstFactor: "one", operation: "add" },
-              },
-            },
-          ],
-        },
+        fragment: { module, entryPoint: "fs", constants, targets: [{ format, blend }] },
         primitive: { topology: "triangle-list" },
+      })
+    }
+    if (!this.aoPipeline || !this.aoBlurPipelines || !this.aoApplyPipeline) {
+      this.aoPipeline = fullscreen("ambient occlusion", OCCLUSION_WGSL, "r8unorm")
+      this.aoBlurPipelines = [
+        fullscreen("ambient occlusion blur x", OCCLUSION_BLUR_WGSL, "r8unorm", undefined, { VERTICAL: 0 }),
+        fullscreen("ambient occlusion blur y", OCCLUSION_BLUR_WGSL, "r8unorm", undefined, { VERTICAL: 1 }),
+      ]
+      // the pixel × its openness
+      this.aoApplyPipeline = fullscreen("ambient occlusion apply", OCCLUSION_APPLY_WGSL, this.hdrFormat, {
+        color: { srcFactor: "dst", dstFactor: "zero", operation: "add" },
+        alpha: { srcFactor: "zero", dstFactor: "one", operation: "add" },
       })
       this.aoBindGroup = null
     }
+    const t = this.occlusionTargets(this.hdrResolveTexture.width, this.hdrResolveTexture.height)
     if (!this.aoUniform) this.aoUniform = this.device.createBuffer({ label: "ambient occlusion uniforms", size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
-    if (!this.aoBindGroup || this.aoBindKey !== this.depthReadView) {
+    if (!this.aoBindGroup || !this.aoBlurGroups || !this.aoApplyGroup || this.aoBindKey !== this.depthReadView) {
+      const dof = { buffer: this.dofUniformBuffer }
       this.aoBindGroup = this.device.createBindGroup({
         label: "ambient occlusion",
         layout: this.aoPipeline.getBindGroupLayout(0),
         entries: [
           { binding: 0, resource: this.maskResolveView },
           { binding: 1, resource: this.depthReadView },
-          { binding: 2, resource: { buffer: this.dofUniformBuffer } },
+          { binding: 2, resource: dof },
           { binding: 3, resource: { buffer: this.aoUniform } },
+          { binding: 4, resource: t.surfaceView },
+        ],
+      })
+      const blur = (i: 0 | 1) =>
+        this.device.createBindGroup({
+          label: "ambient occlusion blur",
+          layout: this.aoBlurPipelines![i].getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: t.openViews[i] },
+            { binding: 1, resource: this.depthReadView! },
+            { binding: 2, resource: dof },
+          ],
+        })
+      this.aoBlurGroups = [blur(0), blur(1)]
+      this.aoApplyGroup = this.device.createBindGroup({
+        label: "ambient occlusion apply",
+        layout: this.aoApplyPipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: t.openViews[0] },
+          { binding: 1, resource: this.depthReadView },
+          { binding: 2, resource: this.maskResolveView },
+          { binding: 3, resource: { buffer: this.aoUniform } },
+          { binding: 4, resource: dof },
         ],
       })
       this.aoBindKey = this.depthReadView
@@ -8431,16 +8510,50 @@ fn neutral(color: vec3f) -> vec3f {
     this.device.queue.writeBuffer(
       this.aoUniform,
       0,
-      new Float32Array([this.ambientOcclusion.distance, this.ambientOcclusion.strength, 0, 0, tanY * this.camera.aspect, tanY, this.hdrResolveTexture.width, this.hdrResolveTexture.height]),
+      new Float32Array([this.ambientOcclusion.distance, this.ambientOcclusion.strength, 0, 0, tanY * this.camera.aspect, tanY, t.width, t.height]),
     )
-    const pass = encoder.beginRenderPass({
-      label: "ambient occlusion",
-      colorAttachments: [{ view: this.hdrResolveTexture.createView(), loadOp: "load", storeOp: "store" }],
+
+    // 1. Surfaces: every model's material draws, as the camera's cull left them.
+    const surfaces = encoder.beginRenderPass({
+      label: "occlusion surfaces",
+      colorAttachments: [{ view: t.surfaceView, clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: "clear", storeOp: "store" }],
+      depthStencilAttachment: { view: t.depthView, depthClearValue: this.depthClear, depthLoadOp: "clear", depthStoreOp: "discard" },
     })
-    pass.setPipeline(this.aoPipeline)
-    pass.setBindGroup(0, this.aoBindGroup)
-    pass.draw(3)
-    pass.end()
+    const camView = this.sceneView("camera")
+    this.forEachInstance((inst) => {
+      if (!inst.model.drawn) return
+      this.setModelDrawState(surfaces, inst)
+      let bound: GPURenderPipeline | null = null
+      for (const draw of inst.drawCalls) {
+        if (draw.type !== "opaque" && draw.type !== "transparent") continue
+        const pipeline = this.sidedPipeline(this.aoSurfacePipeline, draw, false)
+        if (bound !== pipeline) {
+          surfaces.setPipeline(pipeline)
+          if (!bound) {
+            surfaces.setBindGroup(0, camView.perFrame)
+            surfaces.setBindGroup(1, inst.mainPerInstanceBindGroup)
+          }
+          bound = pipeline
+        }
+        surfaces.setBindGroup(2, draw.bindGroup)
+        this.issueDraw(surfaces, draw, "camera")
+      }
+    })
+    surfaces.end()
+
+    const step = (label: string, view: GPUTextureView, pipeline: GPURenderPipeline, group: GPUBindGroup, load: GPULoadOp) => {
+      const pass = encoder.beginRenderPass({ label, colorAttachments: [{ view, loadOp: load, storeOp: "store", clearValue: { r: 1, g: 1, b: 1, a: 1 } }] })
+      pass.setPipeline(pipeline)
+      pass.setBindGroup(0, group)
+      pass.draw(3)
+      pass.end()
+    }
+    // 2. the integral → open[0]   3. blurred across, then down → open[0] again
+    step("ambient occlusion", t.openViews[0], this.aoPipeline, this.aoBindGroup, "clear")
+    step("ambient occlusion blur x", t.openViews[1], this.aoBlurPipelines[0], this.aoBlurGroups[0], "clear")
+    step("ambient occlusion blur y", t.openViews[0], this.aoBlurPipelines[1], this.aoBlurGroups[1], "clear")
+    // 4. into the picture
+    step("ambient occlusion apply", this.hdrResolveTexture.createView(), this.aoApplyPipeline, this.aoApplyGroup, "load")
   }
 
   /**
@@ -10674,6 +10787,21 @@ fn neutral(color: vec3f) -> vec3f {
         },
       },
       (p) => (this.depthPrepassPipeline = p),
+      true,
+    )
+    // Ambient occlusion's surfaces (passes/occlusion.ts, step 1): the same
+    // geometry once more into a target of its own, one sample, its own depth.
+    const aoSurfaceModule = this.device.createShaderModule({ label: "occlusion surfaces", code: occlusionSurfaceWgsl() })
+    this.initRenderPipeline(
+      {
+        label: "occlusion surfaces",
+        layout: mainPipelineLayout,
+        vertex: { module: aoSurfaceModule, entryPoint: "vs", buffers: fullVertexBuffers as GPUVertexBufferLayout[] },
+        fragment: { module: aoSurfaceModule, entryPoint: "fs", targets: [{ format: OCCLUSION_SURFACE_FORMAT }] },
+        primitive: { cullMode: "none" as GPUCullMode },
+        depthStencil: { format: "depth24plus", depthWriteEnabled: true, depthCompare: this.depthAhead },
+      },
+      (p) => (this.aoSurfacePipeline = p),
       true,
     )
     // The SOLID prime: same module, cutoff forced to exactly 1.0. Only texels
