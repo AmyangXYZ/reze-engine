@@ -953,7 +953,9 @@ fn rz_dissolve_patches(restPos: vec3f) -> f32 {
  * whole at its far end and nearly gone at its near one.
  */
 const RZ_SWEEP_BAND: f32 = 6.0;
-fn rz_dissolve_sweep_axis(k: i32) -> vec3f {
+fn rz_dissolve_sweep_axis(k0: i32) -> vec3f {
+  // 7..12 are the same six sides, going by a torn edge (rz_dissolve_edge).
+  let k = select(k0, k0 - 6, k0 > 6);
   if (k == 2) { return vec3f(0.0, -1.0, 0.0); }
   if (k == 3) { return vec3f(1.0, 0.0, 0.0); }
   if (k == 4) { return vec3f(-1.0, 0.0, 0.0); }
@@ -961,7 +963,20 @@ fn rz_dissolve_sweep_axis(k: i32) -> vec3f {
   if (k == 6) { return vec3f(0.0, 0.0, 1.0); }
   return vec3f(0.0, 1.0, 0.0);
 }
+/** A sweep that goes by ONE TORN EDGE, not a stretch of speckle: cloth burning
+ *  away, where the line matters. An effect asks with const DISSOLVE_EDGE = 1;
+ *  written as sides 7..12, so anything from 6950 up is one. */
+fn rz_dissolve_edge(d: f32) -> bool {
+  return d >= 6950.0;
+}
 fn rz_dissolve_sweep(restPos: vec3f, k: i32) -> f32 {
+  if (k > 6) {
+    // Two sizes of the smooth field and no grit: tongues a hand wide with a
+    // finger-wide fray, about a unit either way in all.
+    let torn = (rz_dissolve_field(restPos / 1.1) - 0.5) * 1.5
+      + (rz_dissolve_field(restPos / 0.28 + vec3f(7.3)) - 0.5) * 0.5;
+    return dot(restPos, rz_dissolve_sweep_axis(k)) + torn;
+  }
   // The speckle's own threshold, spread along the axis, and a slow wander so
   // the stretch is not a level band.
   let tear = (rz_dissolve_threshold(restPos) - 0.5) * RZ_SWEEP_BAND
@@ -991,7 +1006,8 @@ fn rz_dissolve_left(d: f32) -> f32 {
 fn rz_dissolve_gap(restPos: vec3f, d: f32) -> f32 {
   if (d >= 900.0) {
     let k = floor(d / 1000.0 + 0.0001);
-    return (rz_dissolve_sweep(restPos, i32(k)) - (d - 1000.0 * k - 500.0)) / 8.0;
+    // The edge's rim is a quarter of a unit; the speckle stretch's, most of one.
+    return (rz_dissolve_sweep(restPos, i32(k)) - (d - 1000.0 * k - 500.0)) / select(8.0, 2.5, k > 6.5);
   }
   if (d >= 1.5) { return rz_dissolve_patches(restPos) - (d - 2.0); }
   return rz_dissolve_threshold(restPos) - d;

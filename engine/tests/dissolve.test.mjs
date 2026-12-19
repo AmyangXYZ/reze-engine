@@ -142,8 +142,31 @@ test("an effect can ask for a sweep: a front that crosses her from one side", ()
   assert.match(engine, /return 1000 \* k \+ 500 \+ Math\.max\(-400, Math\.min\(400, front\)\)/)
   assert.match(engine, /if \(left >= 0\.9995\) return 1\n/, "whole is plain 1 whichever way she goes")
   const common = readFileSync(new URL("../src/shaders/materials/common.ts", import.meta.url), "utf8")
-  assert.match(common, /return \(rz_dissolve_sweep\(restPos, i32\(k\)\) - \(d - 1000\.0 \* k - 500\.0\)\) \/ 8\.0;/)
+  assert.match(common, /return \(rz_dissolve_sweep\(restPos, i32\(k\)\) - \(d - 1000\.0 \* k - 500\.0\)\) \/ select\(8\.0, 2\.5, k > 6\.5\);/)
   // The axis table is written twice, in the shader and where the front is placed.
   assert.match(common, /if \(k == 2\) \{ return vec3f\(0\.0, -1\.0, 0\.0\); \}/)
-  assert.match(engine, /const sign = k === 1 \|\| k === 3 \|\| k === 6 \? 1 : -1/)
+  assert.match(engine, /const sign = side === 1 \|\| side === 3 \|\| side === 6 \? 1 : -1/)
+})
+
+test("an effect can take only her parts: #dissolve parts, by a torn edge, in its own colour", async () => {
+  const { parseDirectives } = await import("../dist/shaders/directives.js")
+  assert.equal(parseDirectives("#dissolve\n").directives.dissolveParts, false)
+  const d = parseDirectives("#dissolve parts\n")
+  assert.equal(d.directives.dissolve, true)
+  assert.equal(d.directives.dissolveParts, true)
+  assert.ok(parseDirectives("#dissolve clothes\n").errors.length > 0)
+  assert.equal(dissolveConstants("const DISSOLVE_APART = 2;\nconst DISSOLVE_EDGE = 1;").edge, true)
+  assert.equal(dissolveConstants("const DISSOLVE_APART = 2;").edge, undefined)
+  const engine = readFileSync(new URL("../src/engine.ts", import.meta.url), "utf8")
+  // The parts' float wins only where it is the further gone, in the buffers and
+  // in a morphing material's base copy alike.
+  assert.match(engine, /if \(inst\.partsDissolve < own && inst\.effectParts\.has\(name\)\) return this\.encodeDissolve\(inst, inst\.partsDissolve, true\)/)
+  assert.match(engine, /t\.base\[15\] = this\.materialDissolveValue\(inst, t\.materialName\)/)
+  // The burn colour rides the xray block's spare row, which the window's own
+  // write must put back.
+  assert.match(engine, /inst\.objectLight\.set\(burn, 104\)/)
+  const common = readFileSync(new URL("../src/shaders/materials/common.ts", import.meta.url), "utf8")
+  assert.match(common, /fn rz_dissolve_edge\(d: f32\) -> bool \{\s*return d >= 6950\.0;/)
+  const slots = readFileSync(new URL("../src/graph/slots.ts", import.meta.url), "utf8")
+  assert.match(slots, /select\(RZ_BURN_COLOR, objectLight\.xray\[1\]\.rgb, objectLight\.xray\[1\]\.w > 0\.5\)/)
 })

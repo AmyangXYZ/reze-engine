@@ -801,6 +801,17 @@ function detectCapsuleBox(store: RigidBodyStore, a: number, b: number, pool: Con
     hy = sz[bi + 1],
     hz = sz[bi + 2]
 
+  // The capsule's axis lies wholly beyond one face of the box by more than
+  // its radius and the margin: no sample below can come within reach, so the
+  // answer is already "no contact". The slack covers the samples being placed
+  // in world space and brought into the box's frame one by one.
+  const reach = rA + CONTACT_MARGIN + 1e-3
+  if (
+    (p1lx > hx + reach && p2lx > hx + reach) || (p1lx < -hx - reach && p2lx < -hx - reach) ||
+    (p1ly > hy + reach && p2ly > hy + reach) || (p1ly < -hy - reach && p2ly < -hy - reach) ||
+    (p1lz > hz + reach && p2lz > hz + reach) || (p1lz < -hz - reach && p2lz < -hz - reach)
+  ) return
+
   // Closest point on segment to box (in box-local). Iterate a few times to
   // converge — clamp each component, recompute t, repeat. Two passes is
   // enough for our use case (capsule modestly larger than box).
@@ -1396,17 +1407,100 @@ function flipOneNormal(c: Contact): void {
 // static-static and group/mask filters were applied once at construction —
 // see RigidBodyStore.getCollisionPairs. SAP / dynamic AABB tree pay off
 // above ~500 bodies; below that this flat sweep wins on cache locality.
+const BLOCK_SHIFT = 3
+const BLOCK = 1 << BLOCK_SHIFT
+let _blockBox = new Float32Array(0)
+let _segPairs: Uint16Array | null = null
+let _segs = new Int32Array(0)
+
+// The pair list cut where the first body or the second body's block changes:
+// (start, end, block) per stretch, offsets into the list. Built once per list.
+function pairSegments(pairs: Uint16Array): Int32Array {
+  if (_segPairs === pairs) return _segs
+  const out: number[] = []
+  const len = pairs.length
+  for (let p = 0; p < len; ) {
+    const i = pairs[p]
+    const blk = pairs[p + 1] >> BLOCK_SHIFT
+    const start = p
+    do p += 2
+    while (p < len && pairs[p] === i && pairs[p + 1] >> BLOCK_SHIFT === blk)
+    out.push(start, p, blk)
+  }
+  _segPairs = pairs
+  _segs = new Int32Array(out)
+  return _segs
+}
+
 export function findContacts(store: RigidBodyStore, pool: ContactPool): void {
   // Inflated by the contact margin and no more: a narrowphase only ever makes
   // a contact within CONTACT_MARGIN, so a fatter box only bought SAT tests on
   // pairs that could never touch — at 0.5 that was most of the collision cost.
   store.updateAabbs(CONTACT_MARGIN + 0.01)
+  // The pair list runs i ascending with each i's partners together, so a
+  // body's box is read once for its whole run. Height first: a figure's
+  // bodies are spread along it, so most pairs are turned away on one axis.
+  // The six comparisons are aabbOverlap's own.
   const pairs = store.getCollisionPairs()
-  for (let p = 0; p < pairs.length; p += 2) {
+  const minA = store.aabbMin
+  const maxA = store.aabbMax
+  // Bodies are boxed together in runs of BLOCK consecutive indices (a rig's
+  // chains are numbered in order, so a run is a stretch of one strand). A
+  // body that misses a run's box misses every body in it, so most of the
+  // pair list is turned away a run at a time. What reaches generateContacts,
+  // and in what order, is exactly what the plain walk reaches.
+  const segs = pairSegments(pairs)
+  const N = store.count
+  const nb = (N + BLOCK - 1) >> BLOCK_SHIFT
+  if (_blockBox.length < nb * 6) _blockBox = new Float32Array(nb * 6)
+  const bb = _blockBox
+  for (let b = 0; b < nb; b++) {
+    // Compared, not Math.min: a NaN box overlaps nothing and must not poison
+    // its neighbours' run.
+    let bx0 = Infinity, by0 = Infinity, bz0 = Infinity
+    let bx1 = -Infinity, by1 = -Infinity, bz1 = -Infinity
+    const end = Math.min(N, (b + 1) << BLOCK_SHIFT)
+    for (let k = b << BLOCK_SHIFT; k < end; k++) {
+      const k3 = k * 3
+      if (minA[k3] < bx0) bx0 = minA[k3]
+      if (minA[k3 + 1] < by0) by0 = minA[k3 + 1]
+      if (minA[k3 + 2] < bz0) bz0 = minA[k3 + 2]
+      if (maxA[k3] > bx1) bx1 = maxA[k3]
+      if (maxA[k3 + 1] > by1) by1 = maxA[k3 + 1]
+      if (maxA[k3 + 2] > bz1) bz1 = maxA[k3 + 2]
+    }
+    const b6 = b * 6
+    bb[b6] = bx0; bb[b6 + 1] = by0; bb[b6 + 2] = bz0
+    bb[b6 + 3] = bx1; bb[b6 + 4] = by1; bb[b6 + 5] = bz1
+  }
+  const ns = segs.length
+  let last = -1
+  let x0 = 0, y0 = 0, z0 = 0, x1 = 0, y1 = 0, z1 = 0
+  for (let s = 0; s < ns; s += 3) {
+    let p = segs[s]
     const i = pairs[p]
-    const j = pairs[p + 1]
-    if (!aabbOverlap(store, i, j)) continue
-    generateContacts(store, i, j, pool)
+    if (i !== last) {
+      last = i
+      const i3 = i * 3
+      x0 = minA[i3]; y0 = minA[i3 + 1]; z0 = minA[i3 + 2]
+      x1 = maxA[i3]; y1 = maxA[i3 + 1]; z1 = maxA[i3 + 2]
+    }
+    const b6 = segs[s + 2] * 6
+    if (
+      !(y0 <= bb[b6 + 4] && y1 >= bb[b6 + 1] &&
+        x0 <= bb[b6 + 3] && x1 >= bb[b6] &&
+        z0 <= bb[b6 + 5] && z1 >= bb[b6 + 2])
+    ) continue
+    const pe = segs[s + 1]
+    for (; p < pe; p += 2) {
+      const j = pairs[p + 1]
+      const j3 = j * 3
+      if (
+        y0 <= maxA[j3 + 1] && y1 >= minA[j3 + 1] &&
+        x0 <= maxA[j3] && x1 >= minA[j3] &&
+        z0 <= maxA[j3 + 2] && z1 >= minA[j3 + 2]
+      ) generateContacts(store, i, j, pool)
+    }
   }
   // Built-in floor: a plane pass against every dynamic body. Cheaper and more
   // complete than routing the huge ground box through the pair machinery —

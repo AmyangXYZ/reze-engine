@@ -35,6 +35,7 @@ import {
   replaySteps,
   simReplay,
   DISSOLVE_PARAMS,
+  activeWindow,
   dissolveConstants,
   dissolveCycleOf,
   effectState,
@@ -1186,6 +1187,16 @@ interface ModelInstance {
   dissolveSweep: number
   /** Her bind-pose box, for placing a sweep's front; measured when first asked. */
   restBounds: { min: [number, number, number]; max: [number, number, number] } | null
+  /** The materials an effect that asks for parts acts on — her clothes — as
+   *  setEffectParts last named them. */
+  effectParts: Set<string>
+  /** How much of those parts is left (a `#dissolve parts` effect), 1 whole,
+   *  and the side its sweep starts from (0 none, 1..6, 7..12 by a torn edge). */
+  partsDissolve: number
+  partsSweep: number
+  /** The parts' own bind-pose box, so the front crosses the clothes and not
+   *  the height of her; measured when first asked, dropped when they change. */
+  partsBounds: { min: [number, number, number]; max: [number, number, number] } | null
   /** The outline hulls' own uniforms, for the materials that have them.
    *
    *  A SEPARATE LIST because they are a separate buffer: the hull pass binds 32
@@ -2146,6 +2157,8 @@ interface EffectInstance {
    * wins over the constant — see dissolveTimingsOf.
    */
   dissolve: DissolveTimings | null
+  /** `#dissolve parts`: only the materials named by setEffectParts go. */
+  dissolveParts: boolean
   /** `#ground`: the floor this effect asks for — colour, linear, and grain. */
   ground: { color: Vec3; noise: number } | null
   /** This effect's OWN clock, as a uniform the field shader reads. Per effect
@@ -7212,6 +7225,7 @@ fn neutral(color: vec3f) -> vec3f {
         paramsTouched: false,
         simNudge: false,
         dissolve: d.dissolve ? dissolveConstants(authored) : null,
+        dissolveParts: d.dissolveParts,
         ground: d.ground ? { color: new Vec3(...d.ground.color), noise: d.ground.noise } : null,
         // Its OWN resolution, no longer the scene's: an effect that never asked
         // for full res is not promoted because a neighbour did.
@@ -9435,7 +9449,10 @@ fn neutral(color: vec3f) -> vec3f {
       const key = rect ? rect.join(",") : ""
       if (key === inst.xrayKey) continue
       inst.xrayKey = key
+      // Row 1 is not the window's: the dissolve's burn colour (writeBurnColor).
+      const burn = inst.objectLight.slice(104, 108)
       inst.objectLight.set(rect ?? new Float32Array(16), 100)
+      inst.objectLight.set(burn, 104)
       this.device.queue.writeBuffer(inst.lightBuffer, 100 * 4, inst.objectLight, 100, 16)
     }
   }
@@ -15089,6 +15106,9 @@ fn neutral(color: vec3f) -> vec3f {
     // Before the texture cache below frees it: a stale entry here would hand a
     // destroyed texture to the next setPlaneFrame.
     this.planeTextures.delete(name)
+    // The camera stays where it last looked. Holding the model here kept all
+    // of it (geometry, motion) alive after it was gone.
+    if (this.cameraTargetModel === inst.model) this.cameraTargetModel = null
     // Its native look too: it skins from this model's buffers, which are
     // destroyed below, and would otherwise go on drawing from them.
     this.nativeLooks?.remove(name)
@@ -18217,6 +18237,10 @@ fn neutral(color: vec3f) -> vec3f {
       dissolvePatches: false,
       dissolveSweep: 0,
       restBounds: null,
+      effectParts: new Set(),
+      partsDissolve: 1,
+      partsSweep: 0,
+      partsBounds: null,
       outlineUniformBuffers: [],
       outlineByMaterial: new Map(),
       cullModelIndex: 0,
@@ -21277,7 +21301,7 @@ fn neutral(color: vec3f) -> vec3f {
     const inst = this.modelInstances.get(modelName)
     if (!inst) return false
     const v = Math.min(1, Math.max(0, value))
-    const side = Math.min(6, Math.max(0, Math.round(sweep)))
+    const side = Math.min(12, Math.max(0, Math.round(sweep)))
     if (inst.dissolve === v && inst.dissolvePatches === patches && inst.dissolveSweep === side) return true
     inst.dissolve = v
     inst.dissolvePatches = patches
@@ -21331,8 +21355,9 @@ fn neutral(color: vec3f) -> vec3f {
    * is left for speckle, 2 more for patches, and for a sweep the place its
    * front stands along her axis. Whole is plain 1 whichever way she goes.
    */
-  private encodeDissolve(inst: ModelInstance, left: number): number {
+  private encodeDissolve(inst: ModelInstance, left: number, parts = false): number {
     if (left >= 0.9995) return 1
+    if (parts) return this.encodeSweep(inst.partsSweep, this.partsBoundsOf(inst), left)
     if (inst.dissolveSweep > 0) {
       if (!inst.restBounds) {
         // Where nearly all of her is, not her outermost vertex: models park
@@ -21354,20 +21379,108 @@ fn neutral(color: vec3f) -> vec3f {
         }
         inst.restBounds = { min, max }
       }
-      // The axis each side goes along, as rz_dissolve_sweep_axis has it.
-      const k = inst.dissolveSweep
-      const axis = k <= 2 ? 1 : k <= 4 ? 0 : 2
-      const sign = k === 1 || k === 3 || k === 6 ? 1 : -1
-      const lo = sign > 0 ? inst.restBounds.min[axis] : -inst.restBounds.max[axis]
-      const hi = sign > 0 ? inst.restBounds.max[axis] : -inst.restBounds.min[axis]
-      // The front runs from past her far end to past her near one, by the
-      // tear's reach (RZ_SWEEP_TEAR and the finer terms), so she starts whole
-      // and ends gone with nothing left standing at either end.
-      const pad = 3.9
-      const front = lo - pad + left * (hi - lo + 2 * pad)
-      return 1000 * k + 500 + Math.max(-400, Math.min(400, front))
+      return this.encodeSweep(inst.dissolveSweep, inst.restBounds, left)
     }
     return left + (inst.dissolvePatches ? 2 : 0)
+  }
+
+  /** A sweep's float: side k (1..6, or 7..12 by a torn edge) and where its
+   *  front stands across `bounds` with `left` of it remaining. No side: speckle. */
+  private encodeSweep(k: number, bounds: { min: [number, number, number]; max: [number, number, number] }, left: number): number {
+    if (k <= 0) return left
+    // The axis each side goes along, as rz_dissolve_sweep_axis has it.
+    const side = k > 6 ? k - 6 : k
+    const axis = side <= 2 ? 1 : side <= 4 ? 0 : 2
+    const sign = side === 1 || side === 3 || side === 6 ? 1 : -1
+    const lo = sign > 0 ? bounds.min[axis] : -bounds.max[axis]
+    const hi = sign > 0 ? bounds.max[axis] : -bounds.min[axis]
+    // The front runs from past the far end to past the near one, by the
+    // tear's reach (the speckle stretch's, or the torn edge's unit), so it
+    // starts whole and ends gone with nothing left standing at either end.
+    const pad = k > 6 ? 1.2 : 3.9
+    const front = lo - pad + left * (hi - lo + 2 * pad)
+    return 1000 * k + 500 + Math.max(-400, Math.min(400, front))
+  }
+
+  /** The bind-pose box of a model's effect parts: the 1st to 99th percentile
+   *  of their vertices along each axis, as restBounds is of the whole of her. */
+  private partsBoundsOf(inst: ModelInstance): { min: [number, number, number]; max: [number, number, number] } {
+    if (inst.partsBounds) return inst.partsBounds
+    const verts = inst.model.getVertices()
+    const indices = inst.model.getIndices()
+    const picked: number[] = []
+    let first = 0
+    for (const mat of inst.model.getMaterials()) {
+      if (inst.effectParts.has(mat.name)) {
+        const step = Math.max(1, Math.floor(mat.vertexCount / 4000))
+        for (let i = 0; i < mat.vertexCount; i += step) picked.push(indices[first + i])
+      }
+      first += mat.vertexCount
+    }
+    const min: [number, number, number] = [0, 0, 0]
+    const max: [number, number, number] = [0, 0, 0]
+    for (let a = 0; a < 3 && picked.length > 0; a++) {
+      const along = picked.map((v) => verts[v * 8 + a]).sort((p, q) => p - q)
+      min[a] = along[Math.floor((along.length - 1) * 0.01)]
+      max[a] = along[Math.ceil((along.length - 1) * 0.99)]
+    }
+    inst.partsBounds = { min, max }
+    return inst.partsBounds
+  }
+
+  /** One material's float: its parts' dissolve where that is the further gone,
+   *  its own or the model's otherwise. */
+  private materialDissolveValue(inst: ModelInstance, name: string): number {
+    const own = Math.min(inst.dissolve, inst.materialDissolve.get(name) ?? 1)
+    if (inst.partsDissolve < own && inst.effectParts.has(name)) return this.encodeDissolve(inst, inst.partsDissolve, true)
+    return this.encodeDissolve(inst, own)
+  }
+
+  /**
+   * Which of a model's materials an effect that asks for PARTS acts on — her
+   * clothes, by PMX material name — as setXrayMaterials names what a window
+   * cuts. `#dissolve parts` takes these apart and leaves the rest of her
+   * whole. Null or empty: none, and such an effect does nothing to her.
+   */
+  setEffectParts(modelName: string, names: readonly string[] | null): boolean {
+    const inst = this.modelInstances.get(modelName)
+    if (!inst) return false
+    const next = new Set(names ?? [])
+    if (next.size === inst.effectParts.size && [...next].every((n) => inst.effectParts.has(n))) return true
+    inst.effectParts = next
+    inst.partsBounds = null
+    this.writeDissolve(inst)
+    return true
+  }
+
+  /** What setEffectParts last named. */
+  getEffectParts(modelName: string): string[] {
+    return [...(this.modelInstances.get(modelName)?.effectParts ?? [])]
+  }
+
+  /** How much of a model's effect parts is left, 1 whole — what a
+   *  `#dissolve parts` effect last asked of her. */
+  getPartsDissolve(modelName: string): number {
+    return this.modelInstances.get(modelName)?.partsDissolve ?? 1
+  }
+
+  private setPartsDissolve(inst: ModelInstance, value: number, sweep: number): void {
+    const v = Math.min(1, Math.max(0, value))
+    const side = Math.min(12, Math.max(0, Math.round(sweep)))
+    if (inst.partsDissolve === v && inst.partsSweep === side) return
+    inst.partsDissolve = v
+    inst.partsSweep = side
+    this.writeDissolve(inst)
+  }
+
+  /** The colour a model's dissolving front burns with, linear and above 1 to
+   *  reach the bloom; null for the engine's own. Row 1 of the xray block. */
+  private writeBurnColor(inst: ModelInstance, c: readonly [number, number, number] | null): void {
+    const o = inst.objectLight
+    const next = c ? [c[0], c[1], c[2], 1] : [0, 0, 0, 0]
+    if (o[104] === Math.fround(next[0]) && o[105] === Math.fround(next[1]) && o[106] === Math.fround(next[2]) && o[107] === next[3]) return
+    o.set(next, 104)
+    this.device.queue.writeBuffer(inst.lightBuffer, 104 * 4, o, 104, 4)
   }
 
   private writeDissolve(inst: ModelInstance): void {
@@ -21375,7 +21488,7 @@ fn neutral(color: vec3f) -> vec3f {
     let moved = false
     for (let i = 0; i < inst.materialNames.length; i++) {
       const name = inst.materialNames[i]
-      const v = this.encodeDissolve(inst, Math.min(inst.dissolve, inst.materialDissolve.get(name) ?? 1))
+      const v = this.materialDissolveValue(inst, name)
       if (inst.dissolveWritten[i] === v) continue
       inst.dissolveWritten[i] = v
       moved = true
@@ -21391,7 +21504,7 @@ fn neutral(color: vec3f) -> vec3f {
     // comparison genuinely re-uploads rather than deciding nothing moved.
     if (moved && inst.materialMorphTargets) {
       for (const t of inst.materialMorphTargets) {
-        t.base[15] = this.encodeDissolve(inst, Math.min(inst.dissolve, inst.materialDissolve.get(t.materialName) ?? 1))
+        t.base[15] = this.materialDissolveValue(inst, t.materialName)
         t.last[15] = Number.NaN
       }
     }
@@ -21750,8 +21863,26 @@ fn neutral(color: vec3f) -> vec3f {
     // top, bottom, left, right, front, back.
     const side = fx.paramLayout.get("DISSOLVE_SWEEP")
     if (side) t.sweep = Math.min(6, Math.max(1, Math.round(fx.paramsData[side.offset]) + 1))
+    const edge = fx.paramLayout.get("DISSOLVE_EDGE")
+    if (edge) t.edge = fx.paramsData[edge.offset] > 0.5
     return t
   }
+
+  /** The colour an effect's dissolve burns with: a `#param color
+   *  DISSOLVE_COLOR`, times its DISSOLVE_GLOW dial (2.5 without one) so it
+   *  reaches the bloom. Null when it names no colour: the engine's blue. */
+  private dissolveColorOf(fx: EffectInstance): [number, number, number] | null {
+    const slot = fx.paramLayout.get("DISSOLVE_COLOR")
+    if (!slot || slot.comps < 3) return null
+    const glow = fx.paramLayout.get("DISSOLVE_GLOW")
+    const g = glow ? Math.max(0, fx.paramsData[glow.offset]) : 2.5
+    const lin = (c: number) => Math.pow(Math.max(0, c), 2.2) * g
+    const d = fx.paramsData
+    return [lin(d[slot.offset]), lin(d[slot.offset + 1]), lin(d[slot.offset + 2])]
+  }
+
+  /** Models whose parts an effect dissolved last frame, as dissolveTouched. */
+  private partsTouched = new Set<string>()
 
   /** Models this wrote a dissolve onto last frame, so one nothing asks for any
    *  more comes back whole instead of holding wherever it was left. */
@@ -21777,15 +21908,28 @@ fn neutral(color: vec3f) -> vec3f {
     // effect that asks.
     const inPatches = new Set<string>()
     const sweeps = new Map<string, number>()
+    // The same, for effects that take only her parts (`#dissolve parts`).
+    const wantParts = new Map<string, number>()
+    const partSweeps = new Map<string, number>()
+    const burn = new Map<string, [number, number, number]>()
     for (const [name, c] of this.dissolveCycles) put(name, sampleDissolveCycle(c, this.sceneClock))
     let transport: number | null = null
     for (const fx of this.effects) {
       if (!fx.dissolve) continue
       const timings = this.dissolveTimingsOf(fx, fx.dissolve)
       const cycle = dissolveCycleOf(timings)
-      if (!cycle) continue
+      // A DISSOLVE_AMOUNT dial is how far gone she is, stated: 0 whole, 1
+      // gone. It stands in for the clock, so it can be held, keyed and run
+      // backwards; a scheduled effect is still whole outside its clips.
+      const amount = fx.paramLayout.get("DISSOLVE_AMOUNT")
+      if (!cycle && !amount) continue
       let v: number
-      if (fx.window && fx.window.length > 0) {
+      if (amount) {
+        const open = !fx.window || fx.window.length === 0 || activeWindow(fx.window, (transport ??= this.transportTime())) !== null
+        v = open ? 1 - Math.min(1, Math.max(0, fx.paramsData[amount.offset])) : 1
+      } else if (!cycle) {
+        continue
+      } else if (fx.window && fx.window.length > 0) {
         transport ??= this.transportTime()
         v = scheduledDissolve(fx.window, cycle, transport)
       } else {
@@ -21793,15 +21937,33 @@ fn neutral(color: vec3f) -> vec3f {
         // own `time` does; a repeating cycle keeps the scene's clock.
         v = sampleDissolveCycle(cycle, cycle.once ? this.sceneClock - fx.epochScene : this.sceneClock)
       }
+      const sweep = timings.sweep ? timings.sweep + (timings.edge ? 6 : 0) : 0
+      const color = this.dissolveColorOf(fx)
       for (const subject of this.castSubjectNames(fx.subjects)) {
+        if (color) burn.set(subject, color)
+        if (fx.dissolveParts) {
+          wantParts.set(subject, Math.min(wantParts.get(subject) ?? 1, v))
+          if (sweep) partSweeps.set(subject, sweep)
+          continue
+        }
         put(subject, v)
         if (timings.patches) inPatches.add(subject)
-        if (timings.sweep) sweeps.set(subject, timings.sweep)
+        if (sweep) sweeps.set(subject, sweep)
       }
     }
     for (const name of this.dissolveTouched) if (!want.has(name)) this.setModelDissolve(name, 1)
     this.dissolveTouched = new Set(want.keys())
     for (const [name, v] of want) this.setModelDissolve(name, v, inPatches.has(name), sweeps.get(name) ?? 0)
+    // Parts and the burn colour: only models an effect touched this frame or
+    // the last are visited, so a scene with no such effect does nothing here.
+    const visit = new Set([...this.partsTouched, ...wantParts.keys(), ...burn.keys()])
+    for (const name of visit) {
+      const inst = this.modelInstances.get(name)
+      if (!inst) continue
+      this.setPartsDissolve(inst, wantParts.get(name) ?? 1, partSweeps.get(name) ?? 0)
+      this.writeBurnColor(inst, burn.get(name) ?? null)
+    }
+    this.partsTouched = new Set([...wantParts.keys(), ...burn.keys()])
   }
 
   /** What setModelDissolve last set, or 1 for a model that has never dissolved. */

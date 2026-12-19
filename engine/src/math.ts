@@ -809,18 +809,62 @@ export class Mat4 {
     out: Float32Array,
     outOffset: number
   ): void {
-    for (let c = 0; c < 4; c++) {
-      const b0 = b[bOffset + c * 4 + 0]
-      const b1 = b[bOffset + c * 4 + 1]
-      const b2 = b[bOffset + c * 4 + 2]
-      const b3 = b[bOffset + c * 4 + 3]
-      out[outOffset + c * 4 + 0] =
+    // The four columns written out one after another, each reading `a` as it
+    // stands (so a call whose `out` is `a` behaves as the loop did).
+    {
+      const b0 = b[bOffset + 0]
+      const b1 = b[bOffset + 1]
+      const b2 = b[bOffset + 2]
+      const b3 = b[bOffset + 3]
+      out[outOffset + 0] =
         a[aOffset + 0] * b0 + a[aOffset + 4] * b1 + a[aOffset + 8] * b2 + a[aOffset + 12] * b3
-      out[outOffset + c * 4 + 1] =
+      out[outOffset + 1] =
         a[aOffset + 1] * b0 + a[aOffset + 5] * b1 + a[aOffset + 9] * b2 + a[aOffset + 13] * b3
-      out[outOffset + c * 4 + 2] =
+      out[outOffset + 2] =
         a[aOffset + 2] * b0 + a[aOffset + 6] * b1 + a[aOffset + 10] * b2 + a[aOffset + 14] * b3
-      out[outOffset + c * 4 + 3] =
+      out[outOffset + 3] =
+        a[aOffset + 3] * b0 + a[aOffset + 7] * b1 + a[aOffset + 11] * b2 + a[aOffset + 15] * b3
+    }
+    {
+      const b0 = b[bOffset + 4]
+      const b1 = b[bOffset + 5]
+      const b2 = b[bOffset + 6]
+      const b3 = b[bOffset + 7]
+      out[outOffset + 4] =
+        a[aOffset + 0] * b0 + a[aOffset + 4] * b1 + a[aOffset + 8] * b2 + a[aOffset + 12] * b3
+      out[outOffset + 5] =
+        a[aOffset + 1] * b0 + a[aOffset + 5] * b1 + a[aOffset + 9] * b2 + a[aOffset + 13] * b3
+      out[outOffset + 6] =
+        a[aOffset + 2] * b0 + a[aOffset + 6] * b1 + a[aOffset + 10] * b2 + a[aOffset + 14] * b3
+      out[outOffset + 7] =
+        a[aOffset + 3] * b0 + a[aOffset + 7] * b1 + a[aOffset + 11] * b2 + a[aOffset + 15] * b3
+    }
+    {
+      const b0 = b[bOffset + 8]
+      const b1 = b[bOffset + 9]
+      const b2 = b[bOffset + 10]
+      const b3 = b[bOffset + 11]
+      out[outOffset + 8] =
+        a[aOffset + 0] * b0 + a[aOffset + 4] * b1 + a[aOffset + 8] * b2 + a[aOffset + 12] * b3
+      out[outOffset + 9] =
+        a[aOffset + 1] * b0 + a[aOffset + 5] * b1 + a[aOffset + 9] * b2 + a[aOffset + 13] * b3
+      out[outOffset + 10] =
+        a[aOffset + 2] * b0 + a[aOffset + 6] * b1 + a[aOffset + 10] * b2 + a[aOffset + 14] * b3
+      out[outOffset + 11] =
+        a[aOffset + 3] * b0 + a[aOffset + 7] * b1 + a[aOffset + 11] * b2 + a[aOffset + 15] * b3
+    }
+    {
+      const b0 = b[bOffset + 12]
+      const b1 = b[bOffset + 13]
+      const b2 = b[bOffset + 14]
+      const b3 = b[bOffset + 15]
+      out[outOffset + 12] =
+        a[aOffset + 0] * b0 + a[aOffset + 4] * b1 + a[aOffset + 8] * b2 + a[aOffset + 12] * b3
+      out[outOffset + 13] =
+        a[aOffset + 1] * b0 + a[aOffset + 5] * b1 + a[aOffset + 9] * b2 + a[aOffset + 13] * b3
+      out[outOffset + 14] =
+        a[aOffset + 2] * b0 + a[aOffset + 6] * b1 + a[aOffset + 10] * b2 + a[aOffset + 14] * b3
+      out[outOffset + 15] =
         a[aOffset + 3] * b0 + a[aOffset + 7] * b1 + a[aOffset + 11] * b2 + a[aOffset + 15] * b3
     }
   }

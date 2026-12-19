@@ -242,7 +242,7 @@ export interface DissolveCycle {
 }
 
 /** The four durations an effect declares, in seconds. */
-export type DissolveTimings = { apart: number; gone: number; back: number; whole: number; once?: boolean; patches?: boolean; sweep?: number }
+export type DissolveTimings = { apart: number; gone: number; back: number; whole: number; once?: boolean; patches?: boolean; sweep?: number; edge?: boolean }
 
 /** Each duration and the name an effect gives it, as a dial or as a constant. */
 export const DISSOLVE_PARAMS = [
@@ -265,7 +265,7 @@ export function dissolveConstants(wgsl: string): DissolveTimings {
     const v = m ? Number(m[1]) : 0
     return Number.isFinite(v) && v > 0 ? v : 0
   }
-  return { apart: one("DISSOLVE_APART"), gone: one("DISSOLVE_GONE"), back: one("DISSOLVE_BACK"), whole: one("DISSOLVE_WHOLE"), ...(one("DISSOLVE_ONCE") > 0 ? { once: true } : {}), ...(one("DISSOLVE_PATCHES") > 0 ? { patches: true } : {}), ...(one("DISSOLVE_SWEEP") > 0 ? { sweep: Math.min(6, Math.round(one("DISSOLVE_SWEEP"))) } : {}) }
+  return { apart: one("DISSOLVE_APART"), gone: one("DISSOLVE_GONE"), back: one("DISSOLVE_BACK"), whole: one("DISSOLVE_WHOLE"), ...(one("DISSOLVE_ONCE") > 0 ? { once: true } : {}), ...(one("DISSOLVE_PATCHES") > 0 ? { patches: true } : {}), ...(one("DISSOLVE_SWEEP") > 0 ? { sweep: Math.min(6, Math.round(one("DISSOLVE_SWEEP"))) } : {}), ...(one("DISSOLVE_EDGE") > 0 ? { edge: true } : {}) }
 }
 
 /**

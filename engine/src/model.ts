@@ -2462,6 +2462,30 @@ export class Model {
 
   private buildClipFromVmdKeyFrames(vmdKeyFrames: VMDKeyFrame[]): AnimationClip {
     const boneTracksByBone: Record<string, Array<{ frame: number; rotation: Quat; translation: Vec3; interpolation: BoneInterpolation }>> = {}
+    // A dance has tens of thousands of keys and a handful of distinct easings,
+    // and an easing is thirteen objects. Keys with the same curves hold ONE
+    // copy, frozen so a write to it fails loudly instead of re-easing every key
+    // that shares it: to change a key's easing, give the key a new one.
+    const curves = new Map<string, BoneInterpolation>()
+    const sharedCurves = (raw: Uint8Array): BoneInterpolation => {
+      // The sixteen bytes rawInterpolationToBoneInterpolation reads.
+      let key = ""
+      for (let c = 0; c < 4; c++) {
+        const b = c * 16
+        key += String.fromCharCode(raw[b], raw[b + 4], raw[b + 8], raw[b + 12])
+      }
+      let ip = curves.get(key)
+      if (!ip) {
+        ip = rawInterpolationToBoneInterpolation(raw)
+        for (const ch of [ip.rotation, ip.translationX, ip.translationY, ip.translationZ]) {
+          for (const pt of ch) Object.freeze(pt)
+          Object.freeze(ch)
+        }
+        Object.freeze(ip)
+        curves.set(key, ip)
+      }
+      return ip
+    }
     for (const keyFrame of vmdKeyFrames) {
       for (const bf of keyFrame.boneFrames) {
         if (!boneTracksByBone[bf.boneName]) boneTracksByBone[bf.boneName] = []
@@ -2469,7 +2493,7 @@ export class Model {
           frame: bf.frame,
           rotation: bf.rotation,
           translation: bf.translation,
-          interpolation: rawInterpolationToBoneInterpolation(bf.interpolation),
+          interpolation: sharedCurves(bf.interpolation),
         })
       }
     }

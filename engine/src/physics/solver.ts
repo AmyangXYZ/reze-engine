@@ -194,6 +194,13 @@ export function solveConstraints(
   store.updateInvInertiaWorld()
   const W = store.invInertiaWorld
 
+  // Each body's rotation matrix, once: a body carries several joints.
+  if (constraints.length > 0) {
+    const N = store.count
+    if (_bodyRot.length < N * 16) _bodyRot = new Float32Array(N * 16)
+    const q = store.orientations
+    for (let i = 0; i < N; i++) Mat4.fromQuatInto(q[i * 4], q[i * 4 + 1], q[i * 4 + 2], q[i * 4 + 3], _bodyRot, i * 16)
+  }
   for (let c = 0; c < constraints.length; c++) {
     setupConstraint(constraints[c], c, cache, store, dt, invDt, iterations)
   }
@@ -446,10 +453,8 @@ function setupConstraint(
 
   const erpScale = con.isLoop ? LOOP_ERP_SCALE : 1.0
 
-  buildBodyMat(store, a, _bodyMatA)
-  buildBodyMat(store, b, _bodyMatB)
-  Mat4.multiplyArrays(_bodyMatA, 0, con.frameA, 0, _TA, 0)
-  Mat4.multiplyArrays(_bodyMatB, 0, con.frameB, 0, _TB, 0)
+  bodyTimesFrame(store, a, con.frameA, _TA)
+  bodyTimesFrame(store, b, con.frameB, _TB)
 
   // Per-body pivots at each body's own joint-frame origin (Spring2-style).
   // Bullet 2.7x's shared mass-weighted anchor (m_AnchorPos) degenerates when
@@ -759,6 +764,13 @@ function iterateConstraint(
   const bi = b * 3
   const imA = invMass[a]
   const imB = invMass[b]
+  // The two bodies' velocities in locals for the whole joint, rounded to the
+  // arrays' float32 at every update exactly as a store would, and written
+  // back once at the end.
+  let aLx = lv[ai], aLy = lv[ai + 1], aLz = lv[ai + 2]
+  let aWx = av[ai], aWy = av[ai + 1], aWz = av[ai + 2]
+  let bLx = lv[bi], bLy = lv[bi + 1], bLz = lv[bi + 2]
+  let bWx = av[bi], bWy = av[bi + 1], bWz = av[bi + 2]
 
   // Linear axes — relVel at the offset point: v_pivot = v_CG + ω × r.
   const lA = base + LEVER_A
@@ -772,12 +784,12 @@ function iterateConstraint(
   const tgt = base + LIN_TGT
   const act = ib + I_LIN_ACT
 
-  const vAx = lv[ai + 0] + av[ai + 1] * rAz - av[ai + 2] * rAy
-  const vAy = lv[ai + 1] + av[ai + 2] * rAx - av[ai + 0] * rAz
-  const vAz = lv[ai + 2] + av[ai + 0] * rAy - av[ai + 1] * rAx
-  const vBx = lv[bi + 0] + av[bi + 1] * rBz - av[bi + 2] * rBy
-  const vBy = lv[bi + 1] + av[bi + 2] * rBx - av[bi + 0] * rBz
-  const vBz = lv[bi + 2] + av[bi + 0] * rBy - av[bi + 1] * rBx
+  const vAx = aLx + aWy * rAz - aWz * rAy
+  const vAy = aLy + aWz * rAx - aWx * rAz
+  const vAz = aLz + aWx * rAy - aWy * rAx
+  const vBx = bLx + bWy * rBz - bWz * rBy
+  const vBy = bLy + bWz * rBx - bWx * rBz
+  const vBz = bLz + bWx * rBy - bWy * rBx
   const dvx = vBx - vAx
   const dvy = vBy - vAy
   const dvz = vBz - vAz
@@ -833,20 +845,20 @@ function iterateConstraint(
 
     if (j === 0) continue
     if (imA > 0) {
-      lv[ai + 0] -= j * imA * axx
-      lv[ai + 1] -= j * imA * axy
-      lv[ai + 2] -= j * imA * axz
-      av[ai + 0] -= j * F[cA + o + 0]
-      av[ai + 1] -= j * F[cA + o + 1]
-      av[ai + 2] -= j * F[cA + o + 2]
+      aLx = Math.fround(aLx - j * imA * axx)
+      aLy = Math.fround(aLy - j * imA * axy)
+      aLz = Math.fround(aLz - j * imA * axz)
+      aWx = Math.fround(aWx - j * F[cA + o + 0])
+      aWy = Math.fround(aWy - j * F[cA + o + 1])
+      aWz = Math.fround(aWz - j * F[cA + o + 2])
     }
     if (imB > 0) {
-      lv[bi + 0] += j * imB * axx
-      lv[bi + 1] += j * imB * axy
-      lv[bi + 2] += j * imB * axz
-      av[bi + 0] += j * F[cB + o + 0]
-      av[bi + 1] += j * F[cB + o + 1]
-      av[bi + 2] += j * F[cB + o + 2]
+      bLx = Math.fround(bLx + j * imB * axx)
+      bLy = Math.fround(bLy + j * imB * axy)
+      bLz = Math.fround(bLz + j * imB * axz)
+      bWx = Math.fround(bWx + j * F[cB + o + 0])
+      bWy = Math.fround(bWy + j * F[cB + o + 1])
+      bWz = Math.fround(bWz + j * F[cB + o + 2])
     }
   }
 
@@ -857,9 +869,9 @@ function iterateConstraint(
   const angWBs = base + ANG_WB
   const angTgt = base + ANG_TGT
   const angAct = ib + I_ANG_ACT
-  const dax = av[bi + 0] - av[ai + 0]
-  const day = av[bi + 1] - av[ai + 1]
-  const daz = av[bi + 2] - av[ai + 2]
+  const dax = bWx - aWx
+  const day = bWy - aWy
+  const daz = bWz - aWz
   const angSprMax = base + ANG_SPR_MAX
   const angSprImp = base + ANG_SPR_IMP
   for (let i = 0; i < 3; i++) {
@@ -878,14 +890,14 @@ function iterateConstraint(
     F[angSprImp + i] = nextS
     if (j === 0) continue
     if (imA > 0) {
-      av[ai + 0] -= j * F[angWAs + o + 0]
-      av[ai + 1] -= j * F[angWAs + o + 1]
-      av[ai + 2] -= j * F[angWAs + o + 2]
+      aWx = Math.fround(aWx - j * F[angWAs + o + 0])
+      aWy = Math.fround(aWy - j * F[angWAs + o + 1])
+      aWz = Math.fround(aWz - j * F[angWAs + o + 2])
     }
     if (imB > 0) {
-      av[bi + 0] += j * F[angWBs + o + 0]
-      av[bi + 1] += j * F[angWBs + o + 1]
-      av[bi + 2] += j * F[angWBs + o + 2]
+      bWx = Math.fround(bWx + j * F[angWBs + o + 0])
+      bWy = Math.fround(bWy + j * F[angWBs + o + 1])
+      bWz = Math.fround(bWz + j * F[angWBs + o + 2])
     }
   }
 
@@ -901,9 +913,9 @@ function iterateConstraint(
       const o = i * 3
       const axx = F[angAxes + o + 0], axy = F[angAxes + o + 1], axz = F[angAxes + o + 2]
       const relAv =
-        (av[bi + 0] - av[ai + 0]) * axx +
-        (av[bi + 1] - av[ai + 1]) * axy +
-        (av[bi + 2] - av[ai + 2]) * axz
+        (bWx - aWx) * axx +
+        (bWy - aWy) * axy +
+        (bWz - aWz) * axz
       const target = F[paTgt + i]
       // Locked axes (act 1) are welds — full gain, like the 0.16.3 fold;
       // softness only tempers the unilateral stops.
@@ -918,14 +930,14 @@ function iterateConstraint(
       }
       if (j === 0) continue
       if (imA > 0) {
-        av[ai + 0] -= j * F[angWAs + o + 0]
-        av[ai + 1] -= j * F[angWAs + o + 1]
-        av[ai + 2] -= j * F[angWAs + o + 2]
+        aWx = Math.fround(aWx - j * F[angWAs + o + 0])
+        aWy = Math.fround(aWy - j * F[angWAs + o + 1])
+        aWz = Math.fround(aWz - j * F[angWAs + o + 2])
       }
       if (imB > 0) {
-        av[bi + 0] += j * F[angWBs + o + 0]
-        av[bi + 1] += j * F[angWBs + o + 1]
-        av[bi + 2] += j * F[angWBs + o + 2]
+        bWx = Math.fround(bWx + j * F[angWBs + o + 0])
+        bWy = Math.fround(bWy + j * F[angWBs + o + 1])
+        bWz = Math.fround(bWz + j * F[angWBs + o + 2])
       }
     }
   }
@@ -938,9 +950,9 @@ function iterateConstraint(
     const nx = F[lim + 0], ny = F[lim + 1], nz = F[lim + 2]
     // Re-read relAv — the spring rows above may have changed av.
     const relAv =
-      (av[bi + 0] - av[ai + 0]) * nx +
-      (av[bi + 1] - av[ai + 1]) * ny +
-      (av[bi + 2] - av[ai + 2]) * nz
+      (bWx - aWx) * nx +
+      (bWy - aWy) * ny +
+      (bWz - aWz) * nz
     let j = LIMIT_SOFTNESS_ANGULAR * (D[db + 1] - relAv) * D[db + 0]
     if (I[ib + I_ANG_LIM_ACT] === 2) {
       const old = D[db + 2]
@@ -953,16 +965,24 @@ function iterateConstraint(
       const gWA = base + ANG_LIM_WA
       const gWB = base + ANG_LIM_WB
       if (imA > 0) {
-        av[ai + 0] -= j * F[gWA + 0]
-        av[ai + 1] -= j * F[gWA + 1]
-        av[ai + 2] -= j * F[gWA + 2]
+        aWx = Math.fround(aWx - j * F[gWA + 0])
+        aWy = Math.fround(aWy - j * F[gWA + 1])
+        aWz = Math.fround(aWz - j * F[gWA + 2])
       }
       if (imB > 0) {
-        av[bi + 0] += j * F[gWB + 0]
-        av[bi + 1] += j * F[gWB + 1]
-        av[bi + 2] += j * F[gWB + 2]
+        bWx = Math.fround(bWx + j * F[gWB + 0])
+        bWy = Math.fround(bWy + j * F[gWB + 1])
+        bWz = Math.fround(bWz + j * F[gWB + 2])
       }
     }
+  }
+  if (imA > 0) {
+    lv[ai] = aLx; lv[ai + 1] = aLy; lv[ai + 2] = aLz
+    av[ai] = aWx; av[ai + 1] = aWy; av[ai + 2] = aWz
+  }
+  if (imB > 0) {
+    lv[bi] = bLx; lv[bi + 1] = bLy; lv[bi + 2] = bLz
+    av[bi] = bWx; av[bi + 1] = bWy; av[bi + 2] = bWz
   }
 }
 
@@ -1232,6 +1252,34 @@ function iterateContactFriction(
     av[bi + 1] += dImp * c.cByT1
     av[bi + 2] += dImp * c.cBzT1
   }
+}
+
+let _bodyRot = new Float32Array(0)
+
+// out = bodyWorld(i) · frame, the three rows a joint reads (the fourth is
+// never used). The same products in the same order as the general 4×4
+// multiply this replaced, so the result is bit-identical.
+function bodyTimesFrame(store: RigidBodyStore, i: number, f: Float32Array, out: Float32Array): void {
+  const R = _bodyRot
+  const o = i * 16
+  const i3 = i * 3
+  const p = store.positions
+  const r0 = R[o], r1 = R[o + 1], r2 = R[o + 2]
+  const r4 = R[o + 4], r5 = R[o + 5], r6 = R[o + 6]
+  const r8 = R[o + 8], r9 = R[o + 9], r10 = R[o + 10]
+  const px = p[i3], py = p[i3 + 1], pz = p[i3 + 2]
+  out[0] = r0 * f[0] + r4 * f[1] + r8 * f[2] + px * f[3]
+  out[1] = r1 * f[0] + r5 * f[1] + r9 * f[2] + py * f[3]
+  out[2] = r2 * f[0] + r6 * f[1] + r10 * f[2] + pz * f[3]
+  out[4] = r0 * f[4] + r4 * f[5] + r8 * f[6] + px * f[7]
+  out[5] = r1 * f[4] + r5 * f[5] + r9 * f[6] + py * f[7]
+  out[6] = r2 * f[4] + r6 * f[5] + r10 * f[6] + pz * f[7]
+  out[8] = r0 * f[8] + r4 * f[9] + r8 * f[10] + px * f[11]
+  out[9] = r1 * f[8] + r5 * f[9] + r9 * f[10] + py * f[11]
+  out[10] = r2 * f[8] + r6 * f[9] + r10 * f[10] + pz * f[11]
+  out[12] = r0 * f[12] + r4 * f[13] + r8 * f[14] + px * f[15]
+  out[13] = r1 * f[12] + r5 * f[13] + r9 * f[14] + py * f[15]
+  out[14] = r2 * f[12] + r6 * f[13] + r10 * f[14] + pz * f[15]
 }
 
 function buildBodyMat(store: RigidBodyStore, i: number, out: Float32Array): void {

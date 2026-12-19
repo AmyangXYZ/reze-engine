@@ -134,6 +134,10 @@ export type EffectDirectives = {
   bloom: boolean
   /** This effect takes the cast apart — the host reads the timing. */
   dissolve: boolean
+  /** `#dissolve parts`: it takes apart only the materials the host named as
+   *  each model's effect parts (Engine.setEffectParts) — her clothes — and
+   *  leaves the rest of her whole. */
+  dissolveParts: boolean
   /** `#ground #rrggbb [noise]`: how this effect DRESSES THE FLOOR while it is
    *  installed — a colour as linear RGB, and the strength of the ground's own
    *  grain (0 flat, 1 strong), which is what keeps soil from being a swatch.
@@ -213,7 +217,7 @@ const SPEC = {
   points: 1,
   textures: 1,
   bloom: 0,
-  dissolve: 0,
+  dissolve: "rest",
   mirror: 0,
   stepped: 0,
   xray: 4,
@@ -294,6 +298,7 @@ export function parseDirectives(wgsl: string): DirectiveResult {
     textures: 0,
     bloom: false,
     dissolve: false,
+    dissolveParts: false,
     ground: null,
     mirror: false,
     stepped: false,
@@ -546,7 +551,12 @@ export function parseDirectives(wgsl: string): DirectiveResult {
         return
       }
       case "dissolve":
+        if (args.length > 1 || (args.length === 1 && args[0] !== "parts")) {
+          errors.push(`${at}: #dissolve takes nothing, or "parts" for only the materials the scene names`)
+          return
+        }
         d.dissolve = true
+        d.dissolveParts = args[0] === "parts"
         return
       case "points":
         d.points = args[0]

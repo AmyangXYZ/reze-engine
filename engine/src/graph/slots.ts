@@ -148,6 +148,8 @@ ${discard}
   // are the ones about to go, and lighting them is what makes the boundary read
   // as burning away rather than as a stencil moving over her.
   var rz_burn = 0.0;
+  // What is about to burn, charred: only behind a torn edge (rz_dissolve_edge).
+  var rz_char = 1.0;
   if (rz_dissolve_on(material.dissolve)) {
     // PER FRAGMENT, from the bind-pose position: the pieces are the noise's,
     // grit inside clumps, never the mesh's triangles, so a large face comes
@@ -163,6 +165,9 @@ ${discard}
     // there, because it is already 1 by a fifth of the way in.
     rz_burn = smoothstep(-RZ_DISSOLVE_EDGE, 0.0, rz_gap)
             * smoothstep(0.0, 0.22, rz_dissolve_left(material.dissolve));
+    if (rz_dissolve_edge(material.dissolve)) {
+      rz_char = mix(1.0, 0.08, smoothstep(-0.5, -0.1, rz_gap));
+    }
   }
 
   var n = safe_normal(input.normal);
@@ -264,7 +269,12 @@ function epilogue(renderClass: RenderClass, alphaMode: AlphaMode, hasOpacity: bo
   // it is emission, not a surface colour, so nothing may ramp or shadow it. Zero
   // on every fragment of every material that is not dissolving, which is what
   // keeps this out of the way of a scene that never uses it.
-  const BURN = ` + RZ_BURN_COLOR * rz_burn`
+  // An effect's own colour for it where it gave one (DISSOLVE_COLOR), kept in
+  // the model's spare xray row; the engine's blue otherwise.
+  const BURN_COLOR = `select(RZ_BURN_COLOR, objectLight.xray[1].rgb, objectLight.xray[1].w > 0.5)`
+  const BURN = ` + ${BURN_COLOR} * rz_burn`
+  // The char darkens the surface and leaves the glow: taken out and put back.
+  const CHAR = `  if (rz_char < 1.0) { out.color = vec4f((out.color.rgb - ${BURN_COLOR} * rz_burn) * rz_char + ${BURN_COLOR} * rz_burn, out.color.a); }\n`
   // The scene fog, last, as the game lays it over a lit surface; an
   // emission-only graph takes none (the game's effect shaders have no fog).
   // A premultiplied colour takes its fog premultiplied too: the haze a pane
@@ -297,14 +307,14 @@ ${ID_WRITE}  return out;
 
   var out: FSOut;
   out.color = vec4f(final_color${LIT}${RIM_ADD}${BURN}, outAlpha);
-${CAST}${FOG}  out.color = rz_finite(out.color);
+${CHAR}${CAST}${FOG}  out.color = rz_finite(out.color);
   out.mask = vec4f(objectLight.bloom, 1.0, rz_aux_mark(), out.color.a);
 ${ID_WRITE}  return out;
 `
   }
   return `${ALBEDO}${RIM}  var out: FSOut;
   out.color = vec4f(final_color${LIT}${RIM_ADD}${BURN}, ${alphaBase});
-${CAST}${FOG}  out.color = rz_finite(out.color);
+${CHAR}${CAST}${FOG}  out.color = rz_finite(out.color);
   out.mask = vec4f(objectLight.bloom, 1.0, rz_aux_mark(), out.color.a);
 ${ID_WRITE}  return out;
 `
