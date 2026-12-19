@@ -19,7 +19,7 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react"
 import { Bomb } from "lucide-react"
 import Loading from "@/components/loading"
-import { ANIMATIONS, ASSETS, CAST } from "@/lib/assets"
+import { ANIMATIONS, ASSETS, CAST, REZE } from "@/lib/assets"
 
 // One playable Reze: WASD or the wheel to run, Space or the button to dance,
 // Shift or the bomb to turn into the Bomb Devil and back, double-click her for
@@ -27,7 +27,7 @@ import { ANIMATIONS, ASSETS, CAST } from "@/lib/assets"
 
 /** Her two looks: one skeleton, one motion set. The first is the one she loads as. */
 const LOOKS = [
-  { id: "reze", pmx: `${CAST}/reze.pmx` },
+  { id: "reze", pmx: `${REZE}/reze.pmx` },
   { id: "reze-bomb", pmx: `${CAST}/reze-bomb.pmx` },
 ]
 /** The materials the engine's name hints leave unstyled, grouped as reze-design

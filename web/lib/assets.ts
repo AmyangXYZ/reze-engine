@@ -17,10 +17,12 @@ export const ASSETS = process.env.NODE_ENV === "production" ? "https://assets.re
  *  never compresses, and the 13 clips are 18.5MB raw against 3.2MB packed. */
 export const ANIMATIONS = process.env.NODE_ENV === "production" ? `${ASSETS}/animations-gz` : "/animations"
 
-/** The cast, shared by every site (reze.design reads the same Reze) rather than
- *  copied into each one's folder. `next dev` reads the same models out of
- *  `public/models/reze`.
- *
- *  `reze-webp`: Reze and her bomb form with their textures as WebP (1.9MB where
- *  the PNGs were 16.3MB). */
+/** Reze, the model reze.design opens on: `reze-v8`, the reworked one, its
+ *  textures WebP and its PMX stored gzipped. The path is the version. `next
+ *  dev` reads a copy out of `public/models/reze-v8`. */
+export const REZE = process.env.NODE_ENV === "production" ? "https://assets.reze.one/demo/reze-v8" : "/models/reze-v8"
+
+/** Her bomb form, which has no reworked model yet: `reze-webp`, the earlier
+ *  cast with its textures as WebP. `next dev` reads it out of
+ *  `public/models/reze`. */
 export const CAST = process.env.NODE_ENV === "production" ? "https://assets.reze.one/demo/reze-webp" : "/models/reze"
