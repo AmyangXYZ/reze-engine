@@ -11681,6 +11681,12 @@ fn neutral(color: vec3f) -> vec3f {
     const dpr = window.devicePixelRatio || 1
     const width = this.fixedRenderSize ? this.fixedRenderSize.width : Math.floor(this.canvas.clientWidth * dpr)
     const height = this.fixedRenderSize ? this.fixedRenderSize.height : Math.floor(this.canvas.clientHeight * dpr)
+    // Nor while the canvas has no size: hidden, collapsed, or not laid out yet.
+    // A zero-sized target is a WebGPU validation error, and every bind group
+    // built on it goes invalid with it. Keep the targets we have (render()
+    // already skips a frame with none); the observer fires again once the
+    // canvas has a size, and that resize applies it.
+    if (width < 1 || height < 1) return
 
     if (!this.multisampleTexture || this.canvas.width !== width || this.canvas.height !== height) {
       this.canvas.width = width
