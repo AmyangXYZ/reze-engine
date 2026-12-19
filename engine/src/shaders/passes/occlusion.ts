@@ -71,8 +71,12 @@ const STEPS: i32 = 8;
   let Pr = viewPos(min(c + vec2i(1, 0), s - 1));
   let Pu = viewPos(max(c - vec2i(0, 1), vec2i(0)));
   let Pd = viewPos(min(c + vec2i(0, 1), s - 1));
-  let dx = select(Pr - P, P - Pl, abs(Pl.z - P.z) < abs(Pr.z - P.z));
-  let dy = select(Pd - P, P - Pu, abs(Pu.z - P.z) < abs(Pd.z - P.z));
+  // At the frame's edge one neighbour is the pixel itself: take the other, or
+  // the cross product is zero and the edge row comes out black.
+  let left = c.x > 0 && (c.x >= s.x - 1 || abs(Pl.z - P.z) < abs(Pr.z - P.z));
+  let up = c.y > 0 && (c.y >= s.y - 1 || abs(Pu.z - P.z) < abs(Pd.z - P.z));
+  let dx = select(Pr - P, P - Pl, left);
+  let dy = select(Pd - P, P - Pu, up);
   var N = normalize(cross(dy, dx));
   if (dot(N, V) < 0.0) { N = -N; }
 
