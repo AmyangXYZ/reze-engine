@@ -78,6 +78,16 @@ struct RzSubject {
    */
   gaze: vec3f,
   looking: bool,
+  /**
+   * Her PARTS being taken apart (an effect with \`#dissolve parts\`: her clothes):
+   * x how much of them is left, 1 whole and 0 gone; y where the edge stands
+   * along its sweep, in model units from her origin (her height for a sweep
+   * from the top or the bottom: root.y + y is about where the edge is in the
+   * world while she is upright); z the side it started from, 1 top, 2 bottom,
+   * 3 and 4 her sides, 5 front, 6 back. (1, 0, 0) while nothing takes them.
+   * What leaves the edge (sparks, embers) is put there with this.
+   */
+  parts: vec3f,
   /** False past the end of the cast, and every field is then zero. */
   valid: bool,
 }
@@ -153,6 +163,7 @@ fn rzSubject(i: i32) -> RzSubject {
   s.bounds = _rzCast[b + 2];
   s.gaze = _rzCast[b + 3].xyz;
   s.looking = _rzCast[b + 3].w > 0.5;
+  s.parts = _rzCast[b + 4].xyz;
   return s;
 }
 

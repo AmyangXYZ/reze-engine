@@ -166,7 +166,27 @@ ${discard}
     rz_burn = smoothstep(-RZ_DISSOLVE_EDGE, 0.0, rz_gap)
             * smoothstep(0.0, 0.22, rz_dissolve_left(material.dissolve));
     if (rz_dissolve_edge(material.dissolve)) {
-      rz_char = mix(1.0, 0.08, smoothstep(-0.5, -0.1, rz_gap));
+      // What the edge is made of (DISSOLVE_STYLE, beside the burn's colour):
+      // 1 a burn, 2 electric, 3 a shift in blocks.
+      let rz_style = objectLight.xray[1].w;
+      if (rz_style > 2.5) {
+        // The blocks about to go light up whole, each cell at one level (the
+        // gap is a cell's), ruled with scan lines that run up the cloth.
+        let rz_lit = smoothstep(-0.5, -0.04, rz_gap);
+        let rz_scan = 0.5 + 0.5 * step(0.45, fract(input.restPos.y * 7.0 - camera.time * 1.6));
+        rz_burn = max(rz_burn, rz_lit * rz_scan);
+      } else if (rz_style > 1.5) {
+        // Arcs crawl over the cloth behind the edge: the thin lines where a
+        // smooth field crosses its middle, redrawn 24 times a second so they
+        // jump rather than flow.
+        let rz_tick = floor(camera.time * 24.0);
+        let rz_field = rz_dissolve_field(input.restPos / 0.34 + vec3f(rz_tick * 0.61, rz_tick * 0.37, rz_tick * 0.83));
+        let rz_arc = pow(saturate(1.0 - abs(rz_field - 0.5) * 11.0), 2.0);
+        let rz_reach = smoothstep(-0.75, -0.08, rz_gap);
+        rz_burn = max(rz_burn, rz_arc * rz_reach * rz_reach * 1.5);
+      } else {
+        rz_char = mix(1.0, 0.08, smoothstep(-0.5, -0.1, rz_gap));
+      }
     }
   }
 

@@ -2151,6 +2151,11 @@ interface EffectInstance {
   paramsTouched: boolean
   /** This frame's: step once at dt 0 although held (paramsTouched, taken). */
   simNudge: boolean
+  /** Its source reads the camera (rzCamera…, rzProject, rzResolution). A pool
+   *  placed against the camera — a frame of boughs round the picture — has to
+   *  be placed again when the camera moves on a paused transport, or it stays
+   *  behind in the world and slides out of place as the view turns and zooms. */
+  readsCamera: boolean
   /**
    * The four durations this effect's `#dissolve` takes the cast apart over, as
    * its source wrote them. Null unless it declared one. A dial of the same name
@@ -2400,6 +2405,8 @@ export class Engine {
   private camera: Camera
   private cameraUniformBuffer!: GPUBuffer
   private cameraMatrixData = new Float32Array(40)
+  /** The view and projection the effects' pools were last stepped against. */
+  private simCamera = new Float32Array(32)
   // Blender-style scene config groups (resolved from EngineOptions)
   private world!: { color: Vec3; strength: number }
   private sun!: { color: Vec3; strength: number; direction: Vec3 }
@@ -7224,6 +7231,7 @@ fn neutral(color: vec3f) -> vec3f {
         seededCast: -1,
         paramsTouched: false,
         simNudge: false,
+        readsCamera: /\brz(Camera[A-Za-z]*|Project|Resolution)\b/.test(authored),
         dissolve: d.dissolve ? dissolveConstants(authored) : null,
         dissolveParts: d.dissolveParts,
         ground: d.ground ? { color: new Vec3(...d.ground.color), noise: d.ground.noise } : null,
@@ -9773,10 +9781,19 @@ fn neutral(color: vec3f) -> vec3f {
   private evaluateEffectSchedules(): void {
     // Read ONCE: it walks the cast, and every effect wants the same answer.
     const transport = this.transportTime()
+    // The camera uniforms are already this frame's (they go out first).
+    let cameraMoved = false
+    for (let i = 0; i < 32; i++) {
+      if (this.simCamera[i] !== this.cameraMatrixData[i]) {
+        cameraMoved = true
+        this.simCamera.set(this.cameraMatrixData.subarray(0, 32))
+        break
+      }
+    }
     for (const fx of this.effects) {
       fx.simReset = false
       fx.simReplay = 0
-      fx.simNudge = fx.paramsTouched
+      fx.simNudge = fx.paramsTouched || (cameraMoved && fx.readsCamera)
       fx.paramsTouched = false
       const keyed = fx.influenceTrack ? sampleParamTrack(fx.influenceTrack, transport) : null
       const level = typeof keyed === "number" ? Math.min(1, Math.max(0, keyed)) : fx.influence
@@ -16154,12 +16171,18 @@ fn neutral(color: vec3f) -> vec3f {
       : null
   }
 
+  /** Buffers freed once the frame's commands are submitted (destroyInstall). */
+  private retiredBuffers: GPUBuffer[] = []
+
   // Build a material's bind group with binding(4) pointing at a given StyleUniforms buffer
   // (the group's buffer when grouped, or the shared zero buffer when ungrouped).
   /** A group's uniform buffer and its maps have the same lifetime — freeing one
    *  without the other is how a re-apply leaks GPU memory a frame at a time. */
   private destroyInstall(install: GroupInstall): void {
-    install.uniformBuffer.destroy()
+    // After the frame goes out, not now: a style applied twice inside one
+    // frame frees a buffer whose first write is still queued, and the queue
+    // reports the write as an error (it is dropped, nothing draws wrong).
+    this.retiredBuffers.push(install.uniformBuffer)
     for (const tex of install.images ?? []) this.releaseGroupMap(tex)
     for (const set of Object.values(install.imagesByMaterial ?? {})) for (const tex of set) this.releaseGroupMap(tex)
   }
@@ -20965,6 +20988,10 @@ fn neutral(color: vec3f) -> vec3f {
     this.resolveTimestamps(encoder)
 
     this.device.queue.submit([encoder.finish()])
+    if (this.retiredBuffers.length) {
+      for (const b of this.retiredBuffers) b.destroy()
+      this.retiredBuffers.length = 0
+    }
 
     // Everything this frame that wasn't animation or physics: uniforms, encoding, submit.
     const renderOnly = performance.now() - tFrame - this.frameAnimMsRaw - this.framePhysicsMsRaw
@@ -21301,7 +21328,7 @@ fn neutral(color: vec3f) -> vec3f {
     const inst = this.modelInstances.get(modelName)
     if (!inst) return false
     const v = Math.min(1, Math.max(0, value))
-    const side = Math.min(12, Math.max(0, Math.round(sweep)))
+    const side = Math.min(18, Math.max(0, Math.round(sweep)))
     if (inst.dissolve === v && inst.dissolvePatches === patches && inst.dissolveSweep === side) return true
     inst.dissolve = v
     inst.dissolvePatches = patches
@@ -21389,7 +21416,7 @@ fn neutral(color: vec3f) -> vec3f {
   private encodeSweep(k: number, bounds: { min: [number, number, number]; max: [number, number, number] }, left: number): number {
     if (k <= 0) return left
     // The axis each side goes along, as rz_dissolve_sweep_axis has it.
-    const side = k > 6 ? k - 6 : k
+    const side = ((k - 1) % 6) + 1
     const axis = side <= 2 ? 1 : side <= 4 ? 0 : 2
     const sign = side === 1 || side === 3 || side === 6 ? 1 : -1
     const lo = sign > 0 ? bounds.min[axis] : -bounds.max[axis]
@@ -21466,7 +21493,7 @@ fn neutral(color: vec3f) -> vec3f {
 
   private setPartsDissolve(inst: ModelInstance, value: number, sweep: number): void {
     const v = Math.min(1, Math.max(0, value))
-    const side = Math.min(12, Math.max(0, Math.round(sweep)))
+    const side = Math.min(18, Math.max(0, Math.round(sweep)))
     if (inst.partsDissolve === v && inst.partsSweep === side) return
     inst.partsDissolve = v
     inst.partsSweep = side
@@ -21475,9 +21502,10 @@ fn neutral(color: vec3f) -> vec3f {
 
   /** The colour a model's dissolving front burns with, linear and above 1 to
    *  reach the bloom; null for the engine's own. Row 1 of the xray block. */
-  private writeBurnColor(inst: ModelInstance, c: readonly [number, number, number] | null): void {
+  private writeBurnColor(inst: ModelInstance, c: readonly [number, number, number, number] | null): void {
     const o = inst.objectLight
-    const next = c ? [c[0], c[1], c[2], 1] : [0, 0, 0, 0]
+    // w: 0 no colour of its own, else 1 + the edge's style (rz_style in the material).
+    const next = c ? [c[0], c[1], c[2], c[3]] : [0, 0, 0, 0]
     if (o[104] === Math.fround(next[0]) && o[105] === Math.fround(next[1]) && o[106] === Math.fround(next[2]) && o[107] === next[3]) return
     o.set(next, 104)
     this.device.queue.writeBuffer(inst.lightBuffer, 104 * 4, o, 104, 4)
@@ -21865,6 +21893,13 @@ fn neutral(color: vec3f) -> vec3f {
     if (side) t.sweep = Math.min(6, Math.max(1, Math.round(fx.paramsData[side.offset]) + 1))
     const edge = fx.paramLayout.get("DISSOLVE_EDGE")
     if (edge) t.edge = fx.paramsData[edge.offset] > 0.5
+    // What the edge is made of, as a dial: an enum's choices in the order
+    // burn, electric, shift. Any of them is a torn edge.
+    const style = fx.paramLayout.get("DISSOLVE_STYLE")
+    if (style) {
+      t.style = Math.min(2, Math.max(0, Math.round(fx.paramsData[style.offset])))
+      t.edge = true
+    }
     return t
   }
 
@@ -21911,7 +21946,7 @@ fn neutral(color: vec3f) -> vec3f {
     // The same, for effects that take only her parts (`#dissolve parts`).
     const wantParts = new Map<string, number>()
     const partSweeps = new Map<string, number>()
-    const burn = new Map<string, [number, number, number]>()
+    const burn = new Map<string, [number, number, number, number]>()
     for (const [name, c] of this.dissolveCycles) put(name, sampleDissolveCycle(c, this.sceneClock))
     let transport: number | null = null
     for (const fx of this.effects) {
@@ -21937,8 +21972,23 @@ fn neutral(color: vec3f) -> vec3f {
         // own `time` does; a repeating cycle keeps the scene's clock.
         v = sampleDissolveCycle(cycle, cycle.once ? this.sceneClock - fx.epochScene : this.sceneClock)
       }
-      const sweep = timings.sweep ? timings.sweep + (timings.edge ? 6 : 0) : 0
-      const color = this.dissolveColorOf(fx)
+      const style = timings.edge ? (timings.style ?? 0) : 0
+      const sweep = timings.sweep ? timings.sweep + (style === 2 ? 12 : timings.edge ? 6 : 0) : 0
+      // Electric: the edge jumps, a little 20 times a second and now and then
+      // further, as a discharge does. On the scene clock, so a paused frame
+      // holds and an export repeats.
+      if (style === 1 && v > 0.002 && v < 0.998) {
+        const tick = Math.floor(this.sceneClock * 20)
+        const h = Math.sin(tick * 127.1 + 311.7) * 43758.5453
+        const r = h - Math.floor(h)
+        v = Math.min(0.998, Math.max(0.002, v + (r - 0.5) * (r > 0.86 ? 0.05 : 0.014)))
+      }
+      const color: [number, number, number, number] | null = (() => {
+        const c = this.dissolveColorOf(fx)
+        if (c) return [c[0], c[1], c[2], 1 + style]
+        // A style with no colour named: the engine's own blue, at its strength.
+        return style > 0 ? [0.5, 1.5, 3.75, 1 + style] : null
+      })()
       for (const subject of this.castSubjectNames(fx.subjects)) {
         if (color) burn.set(subject, color)
         if (fx.dissolveParts) {
@@ -23500,6 +23550,15 @@ fn neutral(color: vec3f) -> vec3f {
     cd[b + 9] = floorY + height * 0.5
     cd[b + 10] = pz
     cd[b + 11] = height * 0.75
+    // Her parts' dissolve, for what leaves the edge (RzSubject.parts).
+    {
+      const enc = inst.partsDissolve < 0.9995 ? this.encodeDissolve(inst, inst.partsDissolve, true) : 1
+      const k = enc >= 900 ? Math.floor(enc / 1000 + 0.0001) : 0
+      cd[b + 16] = inst.partsDissolve
+      cd[b + 17] = k > 0 ? enc - 1000 * k - 500 : 0
+      cd[b + 18] = k > 0 ? ((k - 1) % 6) + 1 : 0
+      cd[b + 19] = 0
+    }
     // Where she is looking — see RzSubject.gaze. Model space from the solve,
     // turned by the placement like every other direction in here.
     const gaze = m.getGaze()

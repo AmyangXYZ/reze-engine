@@ -17,7 +17,7 @@ export const EFFECT_SUBJECTS = 8
 /** Every subject slot's bit: an effect aimed at nobody in particular. */
 export const EFFECT_SUBJECTS_ALL = (1 << EFFECT_SUBJECTS) - 1
 /** vec4 slots per subject: root+dissolve, hip+objectId, bounds, gaze+looking. */
-export const EFFECT_SUBJECT_VEC4S = 4
+export const EFFECT_SUBJECT_VEC4S = 5
 /**
  * Bone anchors, for the WHOLE SCENE rather than per effect — this is an address
  * space that every installed effect draws slots from, and an effect asking for

@@ -955,7 +955,8 @@ fn rz_dissolve_patches(restPos: vec3f) -> f32 {
 const RZ_SWEEP_BAND: f32 = 6.0;
 fn rz_dissolve_sweep_axis(k0: i32) -> vec3f {
   // 7..12 are the same six sides, going by a torn edge (rz_dissolve_edge).
-  let k = select(k0, k0 - 6, k0 > 6);
+  // 13..18 the six again, going in blocks (a style 2 edge).
+  let k = (k0 - 1) % 6 + 1;
   if (k == 2) { return vec3f(0.0, -1.0, 0.0); }
   if (k == 3) { return vec3f(1.0, 0.0, 0.0); }
   if (k == 4) { return vec3f(-1.0, 0.0, 0.0); }
@@ -970,6 +971,17 @@ fn rz_dissolve_edge(d: f32) -> bool {
   return d >= 6950.0;
 }
 fn rz_dissolve_sweep(restPos: vec3f, k: i32) -> f32 {
+  if (k > 12) {
+    // IN BLOCKS: the cloth is cut into cells, a hand across with some split in
+    // four, and a cell goes whole, a little before or after its place in the
+    // line. What is left is a stepped, pixelled edge, a costume being rewritten
+    // rather than burnt.
+    let coarse = floor(restPos / 0.5);
+    let size = select(0.5, 0.25, rz_dissolve_hash(coarse) > 0.5);
+    let cell = floor(restPos / size);
+    return dot((cell + vec3f(0.5)) * size, rz_dissolve_sweep_axis(k))
+      + (rz_dissolve_hash(cell + vec3f(3.0, 11.0, 5.0)) - 0.5) * 1.8;
+  }
   if (k > 6) {
     // Two sizes of the smooth field and no grit: tongues a hand wide with a
     // finger-wide fray, about a unit either way in all.
