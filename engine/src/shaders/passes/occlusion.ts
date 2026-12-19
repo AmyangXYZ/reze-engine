@@ -158,8 +158,8 @@ fn viewPos(c: vec2i) -> vec3f {
 
 const PI: f32 = 3.14159265;
 const HALF_PI: f32 = 1.57079633;
-const SLICES: i32 = 8;
-const STEPS: i32 = 8;
+const SLICES: i32 = 4;
+const STEPS: i32 = 6;
 
 fn viewAt(c: vec2i, d: f32) -> vec3f {
   let uv = (vec2f(c) + 0.5) / aoU[1].zw;
@@ -213,7 +213,12 @@ fn openAt(c: vec2i, d: f32) -> f32 {
 
   var vis = 0.0;
   for (var k = 0; k < SLICES; k++) {
-    let phi = PI * (f32(k) + 0.5) / f32(SLICES);
+    // FEWER SLICES, TURNED PER PIXEL. Four fixed directions leave four-fold
+    // streaks; turned by a 4x4 pattern over the half-size target they cover
+    // sixteen between neighbours, and step 3's blur (seven taps each way, a
+    // whole tile) averages them into the answer of all sixteen.
+    let turn = f32(((c.x / 2) & 3) + ((c.y / 2) & 3) * 4);
+    let phi = PI * (f32(k) + fract(turn * 0.5625 + 0.03125)) / f32(SLICES);
     let dir2 = vec2f(cos(phi), sin(phi));
     let dir3 = vec3f(dir2, 0.0);
     let ortho = dir3 - dot(dir3, V) * V;

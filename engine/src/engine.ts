@@ -8419,8 +8419,8 @@ fn neutral(color: vec3f) -> vec3f {
     // Half the frame, rounded up: the texel at (x, y) answers for pixel (2x, 2y).
     const half = [Math.ceil(width / 2), Math.ceil(height / 2)]
     const open: [GPUTexture, GPUTexture] = [
-      this.device.createTexture({ label: "occlusion openness", size: half, format: "r8unorm", usage }),
-      this.device.createTexture({ label: "occlusion openness (blur)", size: half, format: "r8unorm", usage }),
+      this.device.createTexture({ label: "occlusion openness", size: half, format: "r16float", usage }),
+      this.device.createTexture({ label: "occlusion openness (blur)", size: half, format: "r16float", usage }),
     ]
     this.aoTargets = {
       width,
@@ -8455,10 +8455,10 @@ fn neutral(color: vec3f) -> vec3f {
       })
     }
     if (!this.aoPipeline || !this.aoBlurPipelines || !this.aoApplyPipeline) {
-      this.aoPipeline = fullscreen("ambient occlusion", OCCLUSION_WGSL, "r8unorm")
+      this.aoPipeline = fullscreen("ambient occlusion", OCCLUSION_WGSL, "r16float")
       this.aoBlurPipelines = [
-        fullscreen("ambient occlusion blur x", OCCLUSION_BLUR_WGSL, "r8unorm", undefined, { VERTICAL: 0 }),
-        fullscreen("ambient occlusion blur y", OCCLUSION_BLUR_WGSL, "r8unorm", undefined, { VERTICAL: 1 }),
+        fullscreen("ambient occlusion blur x", OCCLUSION_BLUR_WGSL, "r16float", undefined, { VERTICAL: 0 }),
+        fullscreen("ambient occlusion blur y", OCCLUSION_BLUR_WGSL, "r16float", undefined, { VERTICAL: 1 }),
       ]
       // the pixel × its openness
       this.aoApplyPipeline = fullscreen("ambient occlusion apply", OCCLUSION_APPLY_WGSL, this.hdrFormat, {
