@@ -6512,6 +6512,9 @@ fn neutral(color: vec3f) -> vec3f {
     this.worldEquirectView = null
     const hadSH = this.worldSH !== null
     this.worldSH = null
+    // A decoded image with no pixels is no sky: a 0-sized texture would be a
+    // validation error, and log2(0) a mip count of -Infinity.
+    if (source && (source.width < 1 || source.height < 1)) source = null
     if (source && this.device) {
       // Scene-linear radiance in rgba16float. The composite treats it as light
       // rather than wallpaper (mode 3) — a sun in it rolls off like a sun,
@@ -12948,6 +12951,9 @@ fn neutral(color: vec3f) -> vec3f {
     if (!atlas) return
     const w = Math.min(atlas.width, LYRIC_ATLAS_MAX_W)
     const h = Math.min(atlas.height, LYRIC_ATLAS_MAX_H)
+    // An empty atlas (no glyphs drawn yet) has nothing to copy, and a 0-sized
+    // texture is a validation error that takes the field bind group with it.
+    if (w < 1 || h < 1) return
     if (this.lyricsTexture.width !== w || this.lyricsTexture.height !== h) {
       this.lyricsTexture.destroy()
       this.lyricsTexture = this.device.createTexture({
