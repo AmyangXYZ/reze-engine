@@ -72,7 +72,7 @@ fn viewPos(c: vec2i, d: f32) -> vec3f {
 // is the occlusion pass's.
 fn skin(c: vec2i) -> f32 {
   let b = u32(textureLoad(maskTex, c, 0).b * 255.0 + 0.5);
-  return f32(b >> 1u) / 127.0;
+  return f32(b) / 127.0;
 }
 
 // A colour a blur may take in: every channel finite. Read off the exponent bits, because a

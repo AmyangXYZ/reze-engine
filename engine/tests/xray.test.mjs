@@ -36,7 +36,7 @@ test("every pass that draws her runs the window's test, the shadow excepted", ()
   assert.match(src("shaders/passes/depth-prepass.ts"), /if \(rz_xray_cut\(in\.position, material\.materialId\)\) \{ discard; \}/)
   assert.match(src("shaders/passes/outline.ts"), /if \(rz_xray_cut\(input\.position, material\.xray\.x\)\) \{ discard; \}/)
   // What the window reveals is lit, not left in the shadow of the clothes it cut.
-  assert.match(src("graph/slots.ts"), /let shadow = select\(sampleShadow\(input\.worldPos, n\), 1\.0, rz_xray_inside\(input\.position\)\);/)
+  assert.match(src("graph/slots.ts"), /let shadow = select\(sampleShadow\(input\.worldPos, n\), 1\.0, rz_xray_inside\(input\.position\)\) \* _rzAoDirect;/)
   // A window on the lens changes nothing about what casts a shadow.
   assert.doesNotMatch(src("shaders/passes/shadow.ts"), /rz_xray/)
 })

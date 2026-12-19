@@ -335,6 +335,10 @@ fn rzWorldSpecular(dir: vec3f, roughness: f32) -> vec3f {
  * rather than averaging the whole sky, as the game's does.
  */
 fn rzWorldSpecularLod(dir: vec3f, roughness: f32, unity: f32) -> vec3f {
+  // A crease reflects less of the sky, as it receives less of it.
+  return _rzWorldSpecularLodOpen(dir, roughness, unity) * _rzAo;
+}
+fn _rzWorldSpecularLodOpen(dir: vec3f, roughness: f32, unity: f32) -> vec3f {
   // A SKY TEXTURE, or the best the scene has. The flag is 2 when an HDRI is
   // installed, 1 when the world is a gradient fitted to the same harmonics,
   // and 0 when it is one flat colour — and in the last two cases the ambient
@@ -531,7 +535,7 @@ fn ag_uber(slot: u32, base: vec3f, metallic: f32, roughness: f32, occlusion: f32
   // ... and the environment at a flat 0.0157 rather than through the BRDF fit.
   let envTerm = select((f0 * A + B) * env, env * 0.0157, isFace || isHair);
   // the ambient: the scene's, blended toward the studio's by the material
-  let ambient = mix(rzObjectAmbient(n), studio, saturate(studioBlend));
+  let ambient = mix(rzObjectAmbient(n), studio, saturate(studioBlend)) * _rzAo;
   return emissive + ambient * diffuse + envTerm + direct;
 }
 
@@ -1024,16 +1028,21 @@ fn layer_weight_facing(blend: f32, n: vec3f, v: vec3f) -> f32 {
 // and passes its colour through. The strength lands in the aux target's .b via
 // the epilogue, stored as a quarter so an 8-bit channel carries 0–4: 1 is
 // ray-mmd's skin width, 0 leaves the pixel out of the pass.
+/** The scene's ambient occlusion at this fragment (rz_scene_ao, set by the
+ *  fragment's prelude): how open the surface is, 1 where the setting is off.
+ *  Ambient light and reflections are multiplied by it; direct light, the sun's
+ *  and the lamps', by _rzAoDirect, the share of it the setting's direct dial
+ *  lets through (1 = none of it). Emission takes neither. */
+var<private> _rzAo: f32 = 1.0;
+var<private> _rzAoDirect: f32 = 1.0;
+/** A lamp's colour as a surface receives it. */
+fn _rzLampColor(i: u32) -> vec3f { return rzLightColor(i) * _rzAoDirect; }
 var<private> _rzSubsurface: f32 = 0.0;
 
-/** The aux target's .b, as eight bits: the subsurface strength in the high
- *  seven (a quarter of it), and the LOW bit on every model surface, which is
- *  what the scene's ambient occlusion darkens (the ground, outlines and
- *  particles leave it clear). The low bit, so that where two surfaces share a
- *  pixel (an antialiased edge, a blend) the average still reads as their
- *  strengths' average, and no scattering appears between two that asked for none. */
+/** The aux target's .b: the subsurface strength, a quarter of it, which the
+ *  scattering pass reads to find skin (0 everywhere else). */
 fn rz_aux_mark() -> f32 {
-  return (floor(_rzSubsurface * 127.0 + 0.5) * 2.0 + 1.0) / 255.0;
+  return floor(_rzSubsurface * 127.0 + 0.5) / 255.0;
 }
 
 fn rz_subsurface(strength: f32, color: vec3f) -> vec3f {
@@ -1422,7 +1431,7 @@ fn _rzTubeOne(i: u32, p: vec3f, n: vec3f, v: vec3f, roughness: f32, c: vec3f, h:
   let bulb = rzLightNear(i);
   let aim = rzLightAim(i);
   let facing = select(0.0, 1.0, dot(aim, aim) > 0.5);
-  let col = rzLightColor(i) * (window * window);
+  let col = _rzLampColor(i) * (window * window);
   out.d = col * _rzTubeIrradiance(p, _rzLampN, c, h, aim, bulb);
   if (rzLightSpecular(i) <= 0.0 || _rzTubeIrradiance(p, n, c, h, aim, bulb) <= 0.0) { return out; }
   let r = reflect(-v, n);
@@ -1517,7 +1526,7 @@ fn _rzLampOne(i: u32, p: vec3f, n: vec3f, v: vec3f, roughness: f32) -> _RzLampPa
     // cookie is read and the highlight is worked out for nothing.
     if (aim <= 0.0) { return out; }
   }
-  let cRaw = rzLightColor(i) * rzLightCookie(i, toLight);
+  let cRaw = _rzLampColor(i) * rzLightCookie(i, toLight);
   let shade = _rzLampShadow(i, p, _rzLampN);
   // A scattering surface: the light wraps past the terminator, and a shadow's
   // edge is as soft as the path under the surface is long, channel by channel
@@ -1625,7 +1634,7 @@ fn _rzAddLightOne(i: u32, p: vec3f, n: vec3f, v: vec3f, e: f32) -> _RzLampPair {
     // cookie is read and the highlight is worked out for nothing.
     if (aim <= 0.0) { return out; }
   }
-  let reach = rzLightColor(i) * rzLightCookie(i, toLight) * (falloff * aim * aim * _rzLampShadow(i, p, n));
+  let reach = _rzLampColor(i) * rzLightCookie(i, toLight) * (falloff * aim * aim * _rzLampShadow(i, p, n));
   out.d = reach * ndl;
   out.s = reach * pow(saturate(dot(n, safe_normal(toLight + v))), e) * rzLightSpecular(i);
   return out;
@@ -1710,7 +1719,7 @@ fn rzProbeSpecular(dir: vec3f, wp: vec3f, roughness: f32) -> vec3f {
   let levels = f32(textureNumLevels(probeCube) - 1u);
   let lod = min(r * (1.7 - 0.7 * r) * 6.0, levels);
   let d = rz_box_project(normalize(dir), wp, probe.boxMin.xyz, probe.boxMax.xyz, probe.center.xyz);
-  return textureSampleLevel(probeCube, diffuseSampler, d, lod).rgb * probe.center.w;
+  return textureSampleLevel(probeCube, diffuseSampler, d, lod).rgb * (probe.center.w * _rzAo);
 }
 
 /**

@@ -182,7 +182,8 @@ struct LightUniforms {
    *  draw is lit by the first whose bits it shares (rzMainLight). */
   dirLayers: vec4u,
   /** The cast's rim light (Engine.setRimLight): colour × intensity,
-   *  power; then unused. Black is off. */
+   *  power. Black is off. Then the scene's ambient occlusion
+   *  (Engine.setAmbientOcclusion): on-flag, strength, direct share. */
   rim: array<vec4f, 2>,
   /** The shadowed spots' view-projections, by tile (Engine LAMP_SHADOWS). */
   lampVP: array<mat4x4f, 11>,
@@ -294,6 +295,49 @@ struct LightVP { viewProj: array<mat4x4f, ${SHADOW_CASCADES.length}>, };
 @group(0) @binding(8) var worldEnvTexture: texture_2d<f32>;
 // The cast's own shadow map for a stage's floor — see _rzCastShadow.
 @group(0) @binding(10) var castShadowMap: texture_depth_2d;
+// The scene's ambient occlusion (passes/occlusion.ts): half the frame's size,
+// (openness, the view depth it was measured at). A 1x1 white outside the
+// camera's own view (a mirror, a probe face, a preview), which reads as open.
+@group(0) @binding(7) var sceneAoTexture: texture_2d<f32>;
+
+/**
+ * How open the surface under this fragment is, 0–1, with the setting's
+ * strength applied; 1 where the setting is off or step 1 drew nothing here.
+ *
+ * The four half-size texels round the fragment, bilinear, each weighted by
+ * how near the depth it was measured at is to THIS fragment's: at a
+ * silhouette each surface takes its own answer, so nothing is stepped and
+ * nothing leaks from a collar onto the neck behind it. A fragment none of
+ * them was measured for (a sheer layer over the surface that was) is open.
+ */
+fn rz_scene_ao(fp: vec4f) -> f32 {
+  if (light.rim[1].x == 0.0) { return 1.0; }
+  let s = vec2i(textureDimensions(sceneAoTexture));
+  // the half-size texel (x, y) answers for the frame pixel (2x, 2y)
+  let h = (fp.xy - 0.5) * 0.5;
+  let base = vec2i(floor(h));
+  let f = h - floor(h);
+  // position.w is 1 / clip w, and clip w is the distance in front of the eye
+  let d = 1.0 / max(fp.w, 1e-6);
+  var sum = 0.0;
+  var wsum = 0.0;
+  for (var y = 0; y <= 1; y++) {
+    for (var x = 0; x <= 1; x++) {
+      let t = textureLoad(sceneAoTexture, clamp(base + vec2i(x, y), vec2i(0), s - 1), 0).rg;
+      let dz = (t.y - d) / (0.02 * d + 0.02);
+      let w = (select(1.0 - f.x, f.x, x == 1) * select(1.0 - f.y, f.y, y == 1) + 0.01) * exp(-dz * dz);
+      sum += t.x * w;
+      wsum += w;
+    }
+  }
+  if (wsum < 1e-4) { return 1.0; }
+  // STRENGTH IS AN EXPONENT: 0 leaves the light as it was, 1 is the integral
+  // as measured. A depth buffer is a solid heightfield, where a path tracer
+  // takes what it finds for thin and lets most of the sky back in behind it:
+  // measured against EEVEE's own Ambient Occlusion node (a render of the node
+  // alone, per material), its answer is this one's fourth root, 0.25 here.
+  return pow(saturate(sum / wsum), light.rim[1].y);
+}
 
 /** The stage's reflection probe (Engine.captureReflectionProbe): where it was
  *  captured (xyz) and its strength (w); the box it projects onto, min with the
@@ -719,9 +763,8 @@ const COMMON_VS_WGSL = /* wgsl */ `
 //        un-premultiply color for tonemap and to set the final drawable alpha
 //        (needed for the `premultiplied` canvas alphaMode that blends the
 //        WebGPU surface over the page background).
-//   .b = eight bits (nodes.ts rz_aux_mark): the high seven are the subsurface
-//        strength ÷ 4 a graph's `subsurface` node set, read by the scattering
-//        pass; the low one marks a surface the occlusion pass darkens.
+//   .b = the subsurface strength ÷ 4 a graph's `subsurface` node set (nodes.ts
+//        rz_aux_mark), read by the scattering pass.
 // FS output at location 1 must be vec4f — the blend state references src.a.
 // Materials write mask = vec4f(1.0, 1.0, _rzSubsurface, color.a); ground writes
 // vec4f(0.0, 1.0, 0.0, edgeFade). With src.a coming from the 4th component and

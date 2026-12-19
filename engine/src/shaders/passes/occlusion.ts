@@ -4,31 +4,35 @@
  * open within a distance, cosine-weighted, as Blender's Ambient Occlusion node
  * gives it.
  *
- * Built the way engines with a forward renderer build it (Unity URP's SSAO on
- * its DepthNormals source), in four steps:
+ * Built the way a forward renderer builds it (Unity URP's SSAO on its
+ * DepthNormals source, read by the Lit shader as it shades): measured BEFORE
+ * the scene is drawn, and handed to the materials, which apply it to the light
+ * they gather rather than to the finished pixel.
  *
- *   1. SURFACES. The models are drawn once more, unshaded, into a target of
- *      their own: the surface's SMOOTH normal (its vertex normals, skinned) in
- *      view space, and its view depth. A normal rebuilt from the depth buffer
- *      is the triangle's own, flat across it, and a low-poly arm then comes
- *      out in visible blocks, one shade per face; the vertex normals are what
- *      the mesh's author rounded it with.
+ *   1. SURFACES. The models are drawn once, unshaded, into a target of their
+ *      own: the surface's SMOOTH normal (its vertex normals, skinned) in view
+ *      space, and its view depth. A normal rebuilt from a depth buffer is the
+ *      triangle's own, flat across it, and a low-poly arm then comes out in
+ *      visible blocks, one shade per face; the vertex normals are what the
+ *      mesh's author rounded it with.
  *   2. THE INTEGRAL, horizon-based (Jimenez et al., "Practical Real-Time
  *      Strategies for Accurate Indirect Occlusion", 2016): for each of a few
  *      slices through the view vector, the highest thing on either side within
  *      the distance bounds an arc, and the visible part of the cosine lobe
- *      inside that arc has a closed form. Into a target of its own, at HALF
- *      the frame's size: the term is soft, and it is most of the pass's cost.
+ *      inside that arc has a closed form. At HALF the frame's size: the term
+ *      is soft, and it is most of the cost. Each texel keeps the depth it was
+ *      measured at beside its answer.
  *   3. A BLUR that keeps to the surface: two separable passes weighted by
- *      depth, which take out what a fixed handful of slices leaves behind.
- *   4. THE COMPOSITE, which brings it back to full size by depth too (each
- *      pixel takes the half-size texels on its own surface): every model pixel (the aux target's .b, non-zero where a
- *      model material drew; the ground, outlines and particles leave it clear)
- *      multiplied in the HDR resolve by how open it is.
+ *      that depth, which take out what a handful of slices leaves behind.
+ *   4. THE MATERIALS read it (rz_scene_ao in materials/common.ts): each
+ *      fragment takes the half-size texels at ITS OWN depth, so at a
+ *      silhouette each surface gets its own answer and no edge is stepped.
+ *      Ambient light and reflections are multiplied by it, direct light by a
+ *      share of it, emission not at all; and because that happens before a
+ *      toon ramp, a crease takes the ramp's shadow colour instead of grey.
  *
- * Everything in the depth buffer occludes (the floor under a foot included);
- * only what step 1 drew has a smooth normal, and a pixel it did not draw (a
- * native stage's) falls back to the normal from depth.
+ * Only what step 1 drew occludes or is occluded: the models. A native stage,
+ * which is drawn by its own shaders, takes none.
  */
 import { DISSOLVE_WGSL, JELLY_VERTEX_WGSL, OBJECT_LIGHT_STRUCT_WGSL, XRAY_WGSL } from "../materials/common"
 
@@ -123,14 +127,10 @@ struct VSOut {
 }
 
 export const OCCLUSION_WGSL = /* wgsl */ `
-@group(0) @binding(0) var maskTex: texture_2d<f32>;
-@group(0) @binding(1) var depthTex: texture_depth_multisampled_2d;
-// dofU[2] = (projA, projB): the same z-buffer inversion the composite uses.
-@group(0) @binding(2) var<uniform> dofU: array<vec4f, 3>;
-// aoU[0] = (distance in world units, strength, _, _); aoU[1] = (tanHalfFov·aspect, tanHalfFov, width, height).
-@group(0) @binding(3) var<uniform> aoU: array<vec4f, 2>;
-// Step 1's surfaces: the smooth view normal, and the view depth it was drawn at.
-@group(0) @binding(4) var surfaceTex: texture_2d<f32>;
+// Step 1's surfaces: the smooth view normal in xyz, the view depth in w (0 = none).
+@group(0) @binding(0) var surfaceTex: texture_2d<f32>;
+// aoU[0] = (distance in world units, _, _, _); aoU[1] = (tanHalfFov·aspect, tanHalfFov, width, height).
+@group(0) @binding(1) var<uniform> aoU: array<vec4f, 2>;
 
 struct VsOut { @builtin(position) pos: vec4f };
 
@@ -143,9 +143,10 @@ struct VsOut { @builtin(position) pos: vec4f };
 
 fn size() -> vec2i { return vec2i(aoU[1].zw); }
 
+// Where step 1 drew nothing there is nothing to occlude with: far away.
 fn linearDepth(c: vec2i) -> f32 {
-  let z = textureLoad(depthTex, c, 0);
-  return clamp(dofU[2].y / (z - dofU[2].x), 0.05, 100000.0);
+  let w = textureLoad(surfaceTex, c, 0).w;
+  return select(100000.0, w, w > 0.0);
 }
 
 // View space: x right, y up, z into the screen.
@@ -167,44 +168,16 @@ fn viewAt(c: vec2i, d: f32) -> vec3f {
   return vec3f(ndc * aoU[1].xy * d, d);
 }
 
-fn sampleDepth(c: vec2i, i: i32) -> f32 {
-  return clamp(dofU[2].y / (textureLoad(depthTex, c, i) - dofU[2].x), 0.05, 100000.0);
-}
-
-/** The normal of the face under pixel c (at view position P), from depth: each
- *  axis from the neighbour nearer in depth, so a silhouette does not bend it. */
-fn faceNormal(c: vec2i, P: vec3f, V: vec3f) -> vec3f {
-  let s = size();
-  let Pl = viewPos(max(c - vec2i(1, 0), vec2i(0)));
-  let Pr = viewPos(min(c + vec2i(1, 0), s - 1));
-  let Pu = viewPos(max(c - vec2i(0, 1), vec2i(0)));
-  let Pd = viewPos(min(c + vec2i(0, 1), s - 1));
-  // At the frame's edge one neighbour is the pixel itself: take the other, or
-  // the cross product is zero and the edge row comes out black.
-  let left = c.x > 0 && (c.x >= s.x - 1 || abs(Pl.z - P.z) < abs(Pr.z - P.z));
-  let up = c.y > 0 && (c.y >= s.y - 1 || abs(Pu.z - P.z) < abs(Pd.z - P.z));
-  let dx = select(Pr - P, P - Pl, left);
-  let dy = select(Pd - P, P - Pu, up);
-  let N = normalize(cross(dy, dx));
-  return select(N, -N, dot(N, V) < 0.0);
-}
-
 /** The open part of the hemisphere over the surface at pixel c, depth d: 1 is
  *  all of it. */
 fn openAt(c: vec2i, d: f32) -> f32 {
   let s = size();
   let P = viewAt(c, d);
   let V = normalize(-P);
-  // The smooth normal, where step 1 drew THIS surface: its depth there is the
-  // depth here. Anything else (a native stage, an edge where the two
-  // disagree) takes the face's own from depth.
-  let surf = textureLoad(surfaceTex, c, 0);
-  var N = faceNormal(c, P, V);
-  if (surf.w > 0.0 && abs(surf.w - d) < 0.02 * d + 0.02) {
-    N = surf.xyz;
-    // A back face seen through a double-sided material.
-    if (dot(N, V) < 0.0) { N = -N; }
-  }
+  // The smooth normal step 1 drew; a back face seen through a double-sided
+  // material is turned to the viewer.
+  var N = textureLoad(surfaceTex, c, 0).xyz;
+  if (dot(N, V) < 0.0) { N = -N; }
 
   let R = aoU[0].x;
   // the distance as pixels at this depth, kept to a quarter of the frame
@@ -255,28 +228,24 @@ fn openAt(c: vec2i, d: f32) -> f32 {
   return saturate(vis / f32(SLICES));
 }
 
-// Step 2: how open each model pixel is, raw (1 = all of the hemisphere). The
-// target is half the frame: each of its texels answers for the frame pixel at
-// twice its coordinate.
+// Step 2: how open each surface pixel is, raw (1 = all of the hemisphere), and
+// the depth it was measured at. The target is half the frame: each of its
+// texels answers for the frame pixel at twice its coordinate.
 @fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   let c = min(vec2i(pos.xy) * 2, size() - 1);
-  // .b: a model surface sets its low bit (nodes.ts rz_aux_mark). Tested as
-  // non-zero and not by that bit, because at an antialiased edge the value is
-  // an average of its samples and its low bit means nothing.
-  if (u32(textureLoad(maskTex, c, 0).b * 255.0 + 0.5) == 0u) { return vec4f(1.0); }
-  return vec4f(openAt(c, sampleDepth(c, 0)), 0.0, 0.0, 1.0);
+  let d = textureLoad(surfaceTex, c, 0).w;
+  if (d <= 0.0) { return vec4f(1.0, 0.0, 0.0, 1.0); }
+  return vec4f(openAt(c, d), d, 0.0, 1.0);
 }
 `
 
 /**
- * Step 3: one direction of the blur. Nine taps, each weighted by how close its
- * depth is to the centre's, so the soft result of a surface never leaks over a
- * silhouette onto another.
+ * Step 3: one direction of the blur. Seven taps, each weighted by how close
+ * its depth is to the centre's, so the soft result of a surface never leaks
+ * over a silhouette onto another. The depth rides through untouched.
  */
 export const OCCLUSION_BLUR_WGSL = /* wgsl */ `
 @group(0) @binding(0) var aoTex: texture_2d<f32>;
-@group(0) @binding(1) var depthTex: texture_depth_multisampled_2d;
-@group(0) @binding(2) var<uniform> dofU: array<vec4f, 3>;
 override VERTICAL: bool = false;
 
 struct VsOut { @builtin(position) pos: vec4f };
@@ -288,100 +257,25 @@ struct VsOut { @builtin(position) pos: vec4f };
   return o;
 }
 
-// The depth of a half-size texel: its frame pixel's.
-fn depthAt(c: vec2i) -> f32 {
-  let f = min(c * 2, vec2i(textureDimensions(depthTex)) - 1);
-  return clamp(dofU[2].y / (textureLoad(depthTex, f, 0) - dofU[2].x), 0.05, 100000.0);
-}
-
 @fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   let c = vec2i(pos.xy);
   let s = vec2i(textureDimensions(aoTex));
-  let d = depthAt(c);
+  let here = textureLoad(aoTex, c, 0).rg;
+  let d = here.y;
+  if (d <= 0.0) { return vec4f(1.0, 0.0, 0.0, 1.0); }
   let step = select(vec2i(1, 0), vec2i(0, 1), VERTICAL);
   var sum = 0.0;
   var wsum = 0.0;
   for (var i = -3; i <= 3; i++) {
-    let tc = clamp(c + step * i, vec2i(0), s - 1);
-    let dz = (depthAt(tc) - d) / (0.01 * d + 0.01);
+    let t = textureLoad(aoTex, clamp(c + step * i, vec2i(0), s - 1), 0).rg;
+    let dz = (t.y - d) / (0.01 * d + 0.01);
     let w = exp(-f32(i * i) / 4.5) * exp(-dz * dz);
-    sum += textureLoad(aoTex, tc, 0).r * w;
+    sum += t.x * w;
     wsum += w;
   }
-  return vec4f(sum / wsum, 0.0, 0.0, 1.0);
+  return vec4f(sum / wsum, d, 0.0, 1.0);
 }
 `
 
-/**
- * Step 4: the model pixels of the HDR resolve times their openness.
- *
- * AN EDGE PIXEL IS AN AVERAGE. The colour under it is the mean of its MSAA
- * samples, which may lie on two surfaces (hair over a cheek); one surface's
- * occlusion multiplied over the whole pixel undoes that mean and the
- * silhouette comes out stepped. Where a pixel's depth samples disagree it
- * takes the openness around it plainly, both sides of the edge alike.
- */
-export const OCCLUSION_APPLY_WGSL = /* wgsl */ `
-@group(0) @binding(0) var aoTex: texture_2d<f32>;
-@group(0) @binding(1) var depthTex: texture_depth_multisampled_2d;
-@group(0) @binding(2) var maskTex: texture_2d<f32>;
-// aoU[0] = (distance, strength, _, _)
-@group(0) @binding(3) var<uniform> aoU: array<vec4f, 2>;
-@group(0) @binding(4) var<uniform> dofU: array<vec4f, 3>;
-
-struct VsOut { @builtin(position) pos: vec4f };
-
-@vertex fn vs(@builtin(vertex_index) i: u32) -> VsOut {
-  let p = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
-  var o: VsOut;
-  o.pos = vec4f(p * 2.0 - 1.0, 0.0, 1.0);
-  return o;
-}
-
-fn depthAt(c: vec2i, i: i32) -> f32 {
-  return clamp(dofU[2].y / (textureLoad(depthTex, c, i) - dofU[2].x), 0.05, 100000.0);
-}
-
-@fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
-  let c = vec2i(pos.xy);
-  if (u32(textureLoad(maskTex, c, 0).b * 255.0 + 0.5) == 0u) { discard; }
-  let z0 = depthAt(c, 0);
-  let z1 = depthAt(c, 1);
-  let z2 = depthAt(c, 2);
-  let z3 = depthAt(c, 3);
-  let near = min(min(z0, z1), min(z2, z3));
-  let far = max(max(z0, z1), max(z2, z3));
-  // The four half-size texels round this pixel, bilinear, and on a pixel of
-  // one surface each also by how near its depth is to this one's: the
-  // openness of the collar is not smeared onto the neck behind it. An edge
-  // pixel takes them plainly, both sides alike.
-  let edge = far - near > 0.02 * near + 0.01;
-  let s = vec2i(textureDimensions(aoTex));
-  let full = vec2i(textureDimensions(depthTex));
-  let h = (vec2f(c) + 0.5) * 0.5 - 0.5;
-  let base = vec2i(floor(h));
-  let f = h - floor(h);
-  var sum = 0.0;
-  var wsum = 0.0;
-  for (var y = 0; y <= 1; y++) {
-    for (var x = 0; x <= 1; x++) {
-      let tc = clamp(base + vec2i(x, y), vec2i(0), s - 1);
-      var w = select(1.0 - f.x, f.x, x == 1) * select(1.0 - f.y, f.y, y == 1) + 1e-3;
-      if (!edge) {
-        let dz = (depthAt(min(tc * 2, full - 1), 0) - z0) / (0.01 * z0 + 0.01);
-        w *= exp(-dz * dz) + 1e-4;
-      }
-      sum += textureLoad(aoTex, tc, 0).r * w;
-      wsum += w;
-    }
-  }
-  let open = sum / wsum;
-  // STRENGTH IS AN EXPONENT: 0 leaves the pixel as it was, 1 is the integral
-  // as measured. A depth buffer is a solid heightfield, where a path tracer
-  // takes what it finds for thin and lets most of the sky back in behind it:
-  // measured against EEVEE's own Ambient Occlusion node (a render of the node
-  // alone, per material), its answer is this one's fourth root, 0.25 here.
-  let ao = pow(open, aoU[0].y);
-  return vec4f(ao, ao, ao, 1.0);
-}
-`
+/** The target steps 2 and 3 write and the materials read: (openness, depth). */
+export const OCCLUSION_FORMAT: GPUTextureFormat = "rg16float"

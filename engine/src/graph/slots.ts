@@ -180,11 +180,15 @@ ${gate}
   let sun = select(vec3f(0.0), light.lights[rz_key].color.xyz * light.lights[rz_key].color.w, rz_keyed);
   // Lit through the see-through window: what it reveals would otherwise wear
   // the shadow of the clothes it cut, which reads as dirt rather than as cloth.
-  let shadow = select(sampleShadow(input.worldPos, n), 1.0, rz_xray_inside(input.position));
+  // The scene's ambient occlusion, where the setting is on (1 where it is
+  // off): the ambient below takes all of it, direct light the dial's share.
+  _rzAo = rz_scene_ao(input.position);
+  _rzAoDirect = mix(1.0, _rzAo, light.rim[1].z);
+  let shadow = select(sampleShadow(input.worldPos, n), 1.0, rz_xray_inside(input.position)) * _rzAoDirect;
   // The ambient: this object's own where loaded data gave it one — the game
   // gives every renderer its own — else the world's flat colour or the HDRI's
   // irradiance at this normal.
-  let amb = rzObjectAmbient(n);
+  let amb = rzObjectAmbient(n) * _rzAo;
   let tex_color = tex_s.rgb;
   // The normal the lamps' diffuse layer is lit by, for a principled walk to
   // compute it on the way (rzLightsDiffuseOnce). n is final from here on.

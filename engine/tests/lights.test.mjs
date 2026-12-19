@@ -529,7 +529,7 @@ test("a spot's cookie tints both lamp walks, and lives in record word 15", () =>
   // pattern the floor and not the highlights on it.
   assert.match(wgsl, /return rzLightColor\(i\) \* rzLightCookie\(i, toLight\) \* \(ndl/)
   const walk = readFileSync(new URL("../dist/shaders/materials/nodes.js", import.meta.url), "utf8")
-  assert.match(walk, /let cRaw = rzLightColor\(i\) \* rzLightCookie\(i, toLight\);/)
+  assert.match(walk, /let cRaw = _rzLampColor\(i\) \* rzLightCookie\(i, toLight\);/)
   // Word 15 is (cookie layer + 1): vec 3's w.
   assert.match(wgsl, /let k = _rzLightVec\(i, 3u\)\.w;/)
   const engine = readFileSync(new URL("../src/engine.ts", import.meta.url), "utf8")
