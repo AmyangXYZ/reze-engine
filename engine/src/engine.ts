@@ -4311,7 +4311,7 @@ export class Engine {
     // so the shadow side reads as shade rather than murk; and a back light along the rim.
     // Everything else in the block (shadow, fog, the cast's shadow) is zero,
     // which is off.
-    const light = new Float32Array(120)
+    const light = new Float32Array(this.lightData.length)
     light[0] = 0.22
     light[1] = 0.22
     light[2] = 0.24

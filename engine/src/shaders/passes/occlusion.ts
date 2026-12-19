@@ -5,8 +5,14 @@
  * gives it.
  *
  * It darkens every model pixel afterwards, by a multiply blend straight into
- * the HDR resolve. Which pixels is the low bit of the aux target's .b, set by
- * every model material; the ground, outlines and particles leave it clear.
+ * the HDR resolve. Which pixels is the aux target's .b, where every model
+ * material sets its low bit; the ground, outlines and particles leave it clear.
+ *
+ * AN EDGE PIXEL IS FOUR ANSWERS. The colour under it is the average of its
+ * MSAA samples, which may lie on two surfaces (hair over a cheek); occlusion
+ * measured at one of them and multiplied over the whole pixel undoes that
+ * average and the silhouette comes out stepped. Where a pixel's depth samples
+ * disagree, the integral is taken at each and averaged, as the colour was.
  *
  * The integral is horizon-based (Jimenez et al., "Practical Real-Time Strategies
  * for Accurate Indirect Occlusion", 2016): for each of a few slices through the
@@ -54,12 +60,21 @@ const HALF_PI: f32 = 1.57079633;
 const SLICES: i32 = 8;
 const STEPS: i32 = 8;
 
-@fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
-  let c = vec2i(pos.xy);
-  // .b's low bit: a model surface that takes occlusion (nodes.ts rz_aux_mark).
-  if ((u32(textureLoad(maskTex, c, 0).b * 255.0 + 0.5) & 1u) == 0u) { discard; }
+fn viewAt(c: vec2i, d: f32) -> vec3f {
+  let uv = (vec2f(c) + 0.5) / aoU[1].zw;
+  let ndc = vec2f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+  return vec3f(ndc * aoU[1].xy * d, d);
+}
+
+fn sampleDepth(c: vec2i, i: i32) -> f32 {
+  return clamp(dofU[2].y / (textureLoad(depthTex, c, i) - dofU[2].x), 0.05, 100000.0);
+}
+
+/** The open part of the hemisphere over the surface at pixel c, depth d: 1 is
+ *  all of it. */
+fn openAt(c: vec2i, d: f32) -> f32 {
   let s = size();
-  let P = viewPos(c);
+  let P = viewAt(c, d);
   let V = normalize(-P);
   // The normal from depth, each axis from the neighbour nearer in depth, so a
   // silhouette does not bend it.
@@ -79,7 +94,7 @@ const STEPS: i32 = 8;
   let R = aoU[0].x;
   // the distance as pixels at this depth, kept to a quarter of the frame
   let radiusPx = min(R / (aoU[1].y * P.z) * aoU[1].w * 0.5, aoU[1].w * 0.25);
-  if (radiusPx < 1.0) { discard; }
+  if (radiusPx < 1.0) { return 1.0; }
 
   var vis = 0.0;
   for (var k = 0; k < SLICES; k++) {
@@ -117,12 +132,35 @@ const STEPS: i32 = 8;
     let sinN = sin(n);
     vis += projLen * 0.25 * ((cosN + 2.0 * h0 * sinN - cos(2.0 * h0 - n)) + (cosN + 2.0 * h1 * sinN - cos(2.0 * h1 - n)));
   }
+  return saturate(vis / f32(SLICES));
+}
+
+@fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+  let c = vec2i(pos.xy);
+  // .b: a model surface sets its low bit (nodes.ts rz_aux_mark). Tested as
+  // non-zero and not by that bit, because at an antialiased edge the value is
+  // an average of its samples and its low bit means nothing.
+  if (u32(textureLoad(maskTex, c, 0).b * 255.0 + 0.5) == 0u) { discard; }
+  let d0 = sampleDepth(c, 0);
+  let d1 = sampleDepth(c, 1);
+  let d2 = sampleDepth(c, 2);
+  let d3 = sampleDepth(c, 3);
+  let near = min(min(d0, d1), min(d2, d3));
+  let far = max(max(d0, d1), max(d2, d3));
+  var open = 0.0;
+  // Two surfaces under one pixel: further apart than a slope alone would put
+  // its samples.
+  if (far - near > 0.02 * near + 0.01) {
+    open = 0.25 * (openAt(c, d0) + openAt(c, d1) + openAt(c, d2) + openAt(c, d3));
+  } else {
+    open = openAt(c, d0);
+  }
   // STRENGTH IS AN EXPONENT: 0 leaves the pixel as it was, 1 is the integral
   // as measured. A depth buffer is a solid heightfield, where a path tracer
   // takes what it finds for thin and lets most of the sky back in behind it:
   // measured against EEVEE's own Ambient Occlusion node (a render of the node
   // alone, per material), its answer is this one's fourth root, 0.25 here.
-  let ao = pow(saturate(vis / f32(SLICES)), aoU[0].y);
+  let ao = pow(open, aoU[0].y);
   return vec4f(ao, ao, ao, 1.0);
 }
 `
