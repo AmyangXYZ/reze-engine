@@ -983,11 +983,15 @@ fn rz_dissolve_sweep(restPos: vec3f, k: i32) -> f32 {
       + (rz_dissolve_hash(cell + vec3f(3.0, 11.0, 5.0)) - 0.5) * 1.8;
   }
   if (k > 6) {
-    // Two sizes of the smooth field and no grit: tongues a hand wide with a
-    // finger-wide fray, about a unit either way in all.
-    let torn = (rz_dissolve_field(restPos / 1.1) - 0.5) * 1.5
-      + (rz_dissolve_field(restPos / 0.28 + vec3f(7.3)) - 0.5) * 0.5;
-    return dot(restPos, rz_dissolve_sweep_axis(k)) + torn;
+    // Three sizes of the smooth field and no grit: tongues a hand wide, a
+    // finger-wide fray and a ragged fringe on that, about a unit either way.
+    // And HOLES: where a fourth field peaks the cloth goes early, so pits open
+    // ahead of the line and grow until it reaches them, as paper burns.
+    let torn = (rz_dissolve_field(restPos / 1.1) - 0.5) * 1.4
+      + (rz_dissolve_field(restPos / 0.3 + vec3f(7.3)) - 0.5) * 0.6
+      + (rz_dissolve_field(restPos / 0.09 + vec3f(3.1)) - 0.5) * 0.22;
+    let pit = smoothstep(0.64, 0.9, rz_dissolve_field(restPos / 0.5 + vec3f(19.7))) * 1.3;
+    return dot(restPos, rz_dissolve_sweep_axis(k)) + torn + pit;
   }
   // The speckle's own threshold, spread along the axis, and a slow wander so
   // the stretch is not a level band.

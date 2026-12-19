@@ -179,13 +179,25 @@ ${discard}
         // Arcs crawl over the cloth behind the edge: the thin lines where a
         // smooth field crosses its middle, redrawn 24 times a second so they
         // jump rather than flow.
+        // Thin and kinked: a wide field bent by a fine one, so a line runs a
+        // hand's length and jogs along the way. They strike in patches that
+        // change ten times a second, never the whole cloth at once.
         let rz_tick = floor(camera.time * 24.0);
-        let rz_field = rz_dissolve_field(input.restPos / 0.34 + vec3f(rz_tick * 0.61, rz_tick * 0.37, rz_tick * 0.83));
-        let rz_arc = pow(saturate(1.0 - abs(rz_field - 0.5) * 11.0), 2.0);
-        let rz_reach = smoothstep(-0.75, -0.08, rz_gap);
-        rz_burn = max(rz_burn, rz_arc * rz_reach * rz_reach * 1.5);
+        let rz_o = vec3f(rz_tick * 0.61, rz_tick * 0.37, rz_tick * 0.83);
+        let rz_kink = (rz_dissolve_field(input.restPos / 0.11 + rz_o.zxy) - 0.5) * 0.3;
+        let rz_field = rz_dissolve_field(input.restPos / 0.55 + rz_o) + rz_kink;
+        let rz_arc = pow(saturate(1.0 - abs(rz_field - 0.5) * 26.0), 2.0);
+        let rz_strike = step(0.5, rz_dissolve_hash(floor(input.restPos / 1.3) + vec3f(floor(camera.time * 10.0) * 3.0, 0.0, 0.0)));
+        let rz_reach = smoothstep(-1.1, -0.05, rz_gap);
+        rz_burn = max(rz_burn, rz_arc * rz_reach * mix(0.25, 1.0, rz_strike) * 2.2);
       } else {
-        rz_char = mix(1.0, 0.08, smoothstep(-0.5, -0.1, rz_gap));
+        // Charred well back from the line, with embers still alight in it:
+        // fine veins that creep upward and flicker, brightest at the line.
+        rz_char = mix(1.0, 0.04, smoothstep(-0.6, -0.14, rz_gap));
+        let rz_e = rz_dissolve_field(input.restPos / 0.1 + vec3f(0.0, -camera.time * 0.8, 0.0));
+        let rz_vein = pow(saturate(1.0 - abs(rz_e - 0.5) * 5.0), 2.0);
+        let rz_heat = smoothstep(-0.55, -0.05, rz_gap);
+        rz_burn = max(rz_burn, rz_vein * rz_heat * rz_heat * (0.75 + 0.25 * sin(camera.time * 13.0 + rz_e * 40.0)));
       }
     }
   }

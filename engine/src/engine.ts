@@ -12605,9 +12605,9 @@ fn neutral(color: vec3f) -> vec3f {
    * The host's adjustment to a camera track, added to every pose it samples.
    *
    * A downloaded camera motion is framed for whoever it was made with: a
-   * shorter model wants it lower, a wider stage wants it further back. This
-   * moves the shot without touching its ANGLE — the motion's rotation and roll
-   * are its choreography, and they stay the track's.
+   * shorter model wants it lower, a wider stage wants it further back, and a
+   * stage facing the other way wants it turned. The motion keeps its moves;
+   * these lay a constant on top of them.
    *
    * - `target`: world units, added to the look-at point, so the whole shot
    *   slides with the angle unchanged.
@@ -12615,27 +12615,47 @@ fn neutral(color: vec3f) -> vec3f {
    *   sight. VMD distances are signed (negative is behind the target, the usual
    *   case), so "further" means away from zero on whichever side it is.
    * - `fov`: radians, added to the track's lens, never below a sliver.
+   * - `alpha`, `beta`, `roll`: radians, the orbit's own angles in the orbit's
+   *   own sense (getPose: rotation = (beta - π/2, -alpha, roll)), added to the
+   *   track's: alpha turns the shot round its target, beta raises or lowers it
+   *   (a smaller beta looks from higher up, as the orbit's does), roll tilts it.
    *
    * Only a loaded track reads it: the orbit has its own sliders, and a pose
    * forced through setCameraPose is a statement of where the camera IS.
    */
-  private cameraTrackOffset = { target: new Vec3(0, 0, 0), distance: 0, fov: 0 }
-  setCameraTrackOffset(offset: { target?: { x: number; y: number; z: number }; distance?: number; fov?: number } | null): void {
+  private cameraTrackOffset = { target: new Vec3(0, 0, 0), distance: 0, fov: 0, alpha: 0, beta: 0, roll: 0 }
+  setCameraTrackOffset(
+    offset: {
+      target?: { x: number; y: number; z: number }
+      distance?: number
+      fov?: number
+      alpha?: number
+      beta?: number
+      roll?: number
+    } | null,
+  ): void {
     const t = offset?.target
     this.cameraTrackOffset = {
       target: new Vec3(t?.x ?? 0, t?.y ?? 0, t?.z ?? 0),
       distance: offset?.distance ?? 0,
       fov: offset?.fov ?? 0,
+      alpha: offset?.alpha ?? 0,
+      beta: offset?.beta ?? 0,
+      roll: offset?.roll ?? 0,
     }
   }
 
   /** A sampled track pose with the host's offset laid on. */
   private offsetTrackPose(pose: CameraPose): CameraPose {
     const o = this.cameraTrackOffset
-    if (o.distance === 0 && o.fov === 0 && o.target.x === 0 && o.target.y === 0 && o.target.z === 0) return pose
+    if (
+      o.distance === 0 && o.fov === 0 && o.alpha === 0 && o.beta === 0 && o.roll === 0 &&
+      o.target.x === 0 && o.target.y === 0 && o.target.z === 0
+    )
+      return pose
     return {
       target: new Vec3(pose.target.x + o.target.x, pose.target.y + o.target.y, pose.target.z + o.target.z),
-      rotation: pose.rotation,
+      rotation: new Vec3(pose.rotation.x + o.beta, pose.rotation.y - o.alpha, pose.rotation.z + o.roll),
       distance: pose.distance + Math.sign(pose.distance || -1) * o.distance,
       fov: Math.min(Math.PI * 0.95, Math.max(0.01, pose.fov + o.fov)),
     }
@@ -21424,8 +21444,11 @@ fn neutral(color: vec3f) -> vec3f {
     // The front runs from past the far end to past the near one, by the
     // tear's reach (the speckle stretch's, or the torn edge's unit), so it
     // starts whole and ends gone with nothing left standing at either end.
+    // A torn edge (7..12) also opens holes ahead of itself, so it starts
+    // further back than it ends.
     const pad = k > 6 ? 1.2 : 3.9
-    const front = lo - pad + left * (hi - lo + 2 * pad)
+    const ahead = k > 6 && k <= 12 ? 2.5 : pad
+    const front = lo - pad + left * (hi - lo + pad + ahead)
     return 1000 * k + 500 + Math.max(-400, Math.min(400, front))
   }
 
@@ -23555,8 +23578,21 @@ fn neutral(color: vec3f) -> vec3f {
       const enc = inst.partsDissolve < 0.9995 ? this.encodeDissolve(inst, inst.partsDissolve, true) : 1
       const k = enc >= 900 ? Math.floor(enc / 1000 + 0.0001) : 0
       cd[b + 16] = inst.partsDissolve
-      cd[b + 17] = k > 0 ? enc - 1000 * k - 500 : 0
-      cd[b + 18] = k > 0 ? ((k - 1) % 6) + 1 : 0
+      const side = k > 0 ? ((k - 1) % 6) + 1 : 0
+      let front = k > 0 ? enc - 1000 * k - 500 : 0
+      if (k > 0) {
+        // Held to the parts' own extent: the front starts and ends a little
+        // past them, and what leaves the edge should not start in the air
+        // above her clothes.
+        const pb = this.partsBoundsOf(inst)
+        const axis = side <= 2 ? 1 : side <= 4 ? 0 : 2
+        const sign = side === 1 || side === 3 || side === 6 ? 1 : -1
+        const lo = sign > 0 ? pb.min[axis] : -pb.max[axis]
+        const hi = sign > 0 ? pb.max[axis] : -pb.min[axis]
+        front = Math.max(lo, Math.min(hi, front))
+      }
+      cd[b + 17] = front
+      cd[b + 18] = side
       cd[b + 19] = 0
     }
     // Where she is looking — see RzSubject.gaze. Model space from the solve,
