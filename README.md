@@ -34,7 +34,7 @@ npm install reze-engine
 **Rendering**
 
 - Shader-graph materials: every look is a node graph compiled to WGSL, lit with Unity's own models — URP's Lit (base colour, metallic, smoothness, specular, occlusion, emission) and Lambert for the toon ramps that read the light; style groups bind any materials to any graph; ungrouped materials render a Lit default
-- HDR pipeline end to end — bloom, 4× MSAA, three view transforms (Filmic, Standard, AgX from Blender's own LUT), bladed-bokeh depth of field
+- HDR pipeline end to end — bloom, 4× MSAA, three view transforms (Filmic, Standard, AgX from Blender's own LUT), bladed-bokeh depth of field that reaches the 360 backdrop
 - Colour grading over the tonemapped image: ASC CDL slope / offset / power with contrast and saturation, uniforms-only so dragging a slider rebuilds no pipeline — and the background layer stays ungraded, so a grade shapes the scene without staining the sky behind it
 - Four shadow cascades fitted to the camera every frame: the inner one to the stretch around what it looks at, the outer ones out to everything it sees and the floor the shadows land on, all reaching along the light to the scene's bounds — so a stage's window frames shadow its floor to the far wall, a low sun's long shadow is whole, and a lone dancer keeps a crisp near map
 - Blender's soft terms, opt-in per graph and free where unused: Principled's sheen on `lit` (EEVEE's own curve), subsurface radius and scale (light wraps past the terminator, a lamp's shadow softens over the path's reach), an `ambient_occlusion` node drawn by a horizon-scan pass calibrated to Blender's, and `bump/distance`, Blender's Bump node term for term

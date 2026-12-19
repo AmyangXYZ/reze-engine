@@ -6568,13 +6568,18 @@ fn neutral(color: vec3f) -> vec3f {
         width = w
         height = h
       }
+      // Three levels under the picture: what depth of field reads between its
+      // taps (composite's _rzSky). Level 0 is all that is sampled with it off.
+      const levels = Math.min(4, Math.floor(Math.log2(Math.max(width, height))) + 1)
       const tex = this.device.createTexture({
         label: "backdrop equirect",
         size: [width, height],
+        mipLevelCount: levels,
         format: "rgba8unorm",
         usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
       })
       this.device.queue.copyExternalImageToTexture({ source: upload }, { texture: tex }, [width, height])
+      if (levels > 1) this.generateMipmaps(tex, levels)
       this.backdropEquirectTexture = tex
       this.backdropEquirectView = tex.createView()
     }

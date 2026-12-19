@@ -271,6 +271,49 @@ fn circleOfConfusion(depth: f32) -> f32 {
   return select(-radius, radius, delta >= 0.0);
 }
 
+/** The 360 backdrop along the view ray through a point of the frame (NDC). */
+fn _rzSkyAt(ndc: vec2f, lod: f32) -> vec3f {
+  let dir = normalize(viewU[5].xyz + ndc.x * viewU[3].w * viewU[3].xyz + ndc.y * viewU[4].w * viewU[4].xyz);
+  // LH world (+Z forward): longitude = atan2(x, z), Babylon-PhotoDome convention.
+  let su = 0.5 + atan2(dir.x, dir.z) * 0.15915494309;  // 1/(2π)
+  let sv = 0.5 - asin(clamp(dir.y, -1.0, 1.0)) * 0.31830988618;  // 1/π
+  return textureSampleLevel(bgEquirect, bloomSamp, vec2f(su, sv), lod).rgb;
+}
+
+/** The 360 backdrop as the lens sees it: sharp with depth of field off, and
+ *  with it on, gathered over the blur circle of a point at infinity — the same
+ *  bladed disk the scene's gather walks, so a sky behind a far-blurred stage is
+ *  as soft as the stage's furthest wall. A picture (mode 2) is read from the
+ *  mip whose texels span the gap between two taps, so the disk fills in
+ *  instead of printing the picture once per tap; a sky of light (mode 3) keeps
+ *  level 0, its other levels being the reflections' roughness chain. */
+fn _rzSky(ndc: vec2f, fullSz: vec2f) -> vec3f {
+  let centre = _rzSkyAt(ndc, 0.0);
+  let radius = min(dofU[0].w, 1.0) * dofU[1].x;
+  if (dofU[0].x < 0.5 || radius <= 0.35) { return centre; }
+  let sampleCount = clamp(dofU[1].z, 6.0, 24.0);
+  let blades = clamp(dofU[1].y, 3.0, 12.0);
+  let sector = 6.28318530718 / blades;
+  let px = vec2f(2.0, -2.0) / fullSz;
+  // Texels under one pixel at the frame's centre, times the pixels between taps.
+  let texels = f32(textureDimensions(bgEquirect).x) * 0.15915494309 * 2.0 * viewU[4].w / fullSz.y;
+  let gap = radius * sqrt(3.14159265359 / sampleCount) * texels;
+  let lod = select(0.0, clamp(log2(max(gap, 1.0)) + 0.5, 0.0, f32(textureNumLevels(bgEquirect)) - 1.0), viewU[2].w < 2.5);
+  var acc = _rzSkyAt(ndc, lod);
+  for (var i = 0u; i < 24u; i++) {
+    if (f32(i) >= sampleCount) { break; }
+    let fi = f32(i) + 0.5;
+    let ring = sqrt(fi / sampleCount);
+    let angle = fi * 2.39996323;
+    let localAngle = (fract((angle + 3.14159265359) / sector) - 0.5) * sector;
+    let polygonRadius = cos(3.14159265359 / blades) / max(cos(localAngle), 0.01);
+    var disk = vec2f(cos(angle), sin(angle)) * ring * polygonRadius;
+    disk.x *= max(dofU[1].w, 0.25);
+    acc += _rzSkyAt(ndc + disk * radius * px, lod);
+  }
+  return acc / (min(sampleCount, 24.0) + 1.0);
+}
+
 /** Premultiplied scene color (HDR + bloom) at an arbitrary pixel, for the
  *  bokeh gather. Explicit-LOD sampling only — legal in non-uniform flow. */
 fn sceneSample(coord: vec2<i32>, fullSzI: vec2<i32>, fullSz: vec2f) -> vec4f {
@@ -649,8 +692,8 @@ const COMPOSITE_BODY = /* wgsl */ `
   // background are heavily down-weighted so a sharp subject doesn't bleed into
   // a blurred foreground; the reverse leak (background bokeh over the subject
   // edge) is damped less — that soft halo is what real lenses do. Scene layer
-  // only: the composited background (solid / 360 / effect) stays sharp, which
-  // is invisible while it sits at infinity behind a far-blurred stage.
+  // only here: a 360 backdrop takes its own blur where it is sampled (_rzSky),
+  // a solid colour needs none, and a background effect stays as it drew.
   var scenePm = vec4f(combined * alpha, alpha);
   if (dofU[0].x > 0.5) {
     let centerDepth = linearDepth(coord);
@@ -761,10 +804,7 @@ const COMPOSITE_BODY = /* wgsl */ `
   let dir = normalize(viewU[5].xyz + ndc.x * viewU[3].w * viewU[3].xyz + ndc.y * viewU[4].w * viewU[4].xyz);
   if (BACKGROUND_COND) {
     if (bg.w > 1.5) {
-      // LH world (+Z forward): longitude = atan2(x, z), Babylon-PhotoDome convention.
-      let su = 0.5 + atan2(dir.x, dir.z) * 0.15915494309;  // 1/(2π)
-      let sv = 0.5 - asin(clamp(dir.y, -1.0, 1.0)) * 0.31830988618;  // 1/π
-      bgPm = textureSampleLevel(bgEquirect, bloomSamp, vec2f(su, sv), 0.0).rgb;
+      bgPm = _rzSky(ndc, fullSz);
       if (bg.w > 2.5) {
         // Mode 3: the texels are scene-linear RADIANCE, not display wallpaper.
         // Same exposure, same view transform, same user gamma as the scene —
