@@ -1026,24 +1026,14 @@ fn layer_weight_facing(blend: f32, n: vec3f, v: vec3f) -> f32 {
 // ray-mmd's skin width, 0 leaves the pixel out of the pass.
 var<private> _rzSubsurface: f32 = 0.0;
 
-// ─── AMBIENT OCCLUSION node ─────────────────────────────────────────
-// Marks this fragment for the screen-space occlusion pass (passes/occlusion.ts)
-// and passes its colour through: the pass multiplies the pixel afterwards.
-var<private> _rzOcclusion: f32 = 0.0;
-
-fn rz_occlusion(strength: f32, color: vec3f) -> vec3f {
-  _rzOcclusion = clamp(strength, 0.0, 1.0);
-  return color;
-}
-
-/** The aux target's .b, as eight bits. A pixel with no occlusion keeps the
- *  subsurface strength in the low seven (a quarter of it, as before). One
- *  that asks for occlusion sets the top bit, then three bits of how much
- *  (1–8 eighths) and four of the subsurface strength. */
+/** The aux target's .b, as eight bits: the subsurface strength in the high
+ *  seven (a quarter of it), and the LOW bit on every model surface, which is
+ *  what the scene's ambient occlusion darkens (the ground, outlines and
+ *  particles leave it clear). The low bit, so that where two surfaces share a
+ *  pixel (an antialiased edge, a blend) the average still reads as their
+ *  strengths' average, and no scattering appears between two that asked for none. */
 fn rz_aux_mark() -> f32 {
-  if (_rzOcclusion <= 0.0) { return floor(_rzSubsurface * 127.0 + 0.5) / 255.0; }
-  let k = clamp(floor(_rzOcclusion * 8.0 + 0.5), 1.0, 8.0) - 1.0;
-  return (128.0 + 16.0 * k + floor(_rzSubsurface * 15.0 + 0.5)) / 255.0;
+  return (floor(_rzSubsurface * 127.0 + 0.5) * 2.0 + 1.0) / 255.0;
 }
 
 fn rz_subsurface(strength: f32, color: vec3f) -> vec3f {

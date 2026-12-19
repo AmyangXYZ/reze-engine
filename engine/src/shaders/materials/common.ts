@@ -719,8 +719,9 @@ const COMMON_VS_WGSL = /* wgsl */ `
 //        un-premultiply color for tonemap and to set the final drawable alpha
 //        (needed for the `premultiplied` canvas alphaMode that blends the
 //        WebGPU surface over the page background).
-//   .b = subsurface strength ÷ 4 — what a graph's `subsurface` node set, 0 for
-//        everything else. Read by the scattering pass (passes/subsurface.ts).
+//   .b = eight bits (nodes.ts rz_aux_mark): the high seven are the subsurface
+//        strength ÷ 4 a graph's `subsurface` node set, read by the scattering
+//        pass; the low one marks a surface the occlusion pass darkens.
 // FS output at location 1 must be vec4f — the blend state references src.a.
 // Materials write mask = vec4f(1.0, 1.0, _rzSubsurface, color.a); ground writes
 // vec4f(0.0, 1.0, 0.0, edgeFade). With src.a coming from the 4th component and

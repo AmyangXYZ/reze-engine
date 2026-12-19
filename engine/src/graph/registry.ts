@@ -1069,19 +1069,6 @@ export const NODE_REGISTRY: Record<string, NodeSpec> = {
    * red furthest, never across a depth step. Strength scales the width; 1 is
    * ray-mmd's skin, up to 4. It has to lie on the path to the output to take effect.
    */
-  /**
-   * Blender's Ambient Occlusion node, as a pass-through: the colour goes on
-   * unchanged and the pixel is darkened afterwards by how closed in it is
-   * (a screen-space pass; Engine.setOcclusionDistance is its reach). It has
-   * to lie on the path to the output to take effect.
-   */
-  ambient_occlusion: {
-    /** strength: how much of the occlusion is laid in, as the Factor of the
-     *  Mix (Multiply) a Blender graph puts the node's AO through. */
-    inputs: { color: C([1, 1, 1], true), strength: F(1) },
-    outputs: { color: "color" },
-    emit: (a) => `rz_occlusion(${a.strength}, ${a.color})`,
-  },
   subsurface: {
     inputs: { color: C([1, 1, 1], true), strength: F(1) },
     outputs: { color: "color" },

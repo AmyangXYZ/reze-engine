@@ -1,14 +1,12 @@
 /**
- * Screen-space ambient occlusion — what a graph's `ambient_occlusion` node asks
- * for, as Blender's Ambient Occlusion node gives it: how much of the hemisphere
- * above the surface is open within a distance, cosine-weighted.
+ * Screen-space ambient occlusion, a setting of the scene
+ * (Engine.setAmbientOcclusion): how much of the hemisphere above a surface is
+ * open within a distance, cosine-weighted, as Blender's Ambient Occlusion node
+ * gives it.
  *
- * The node cannot read the depth buffer it is being drawn into, so it marks its
- * pixels (the top bit of the aux target's .b, with its strength beside it) and
- * this pass darkens exactly those afterwards, by a multiply blend
- * straight into the HDR resolve. Blender multiplies the base colour by the
- * node's output; multiplying the lit pixel is the same thing wherever the
- * surface is diffuse, which is where the node is used.
+ * It darkens every model pixel afterwards, by a multiply blend straight into
+ * the HDR resolve. Which pixels is the low bit of the aux target's .b, set by
+ * every model material; the ground, outlines and particles leave it clear.
  *
  * The integral is horizon-based (Jimenez et al., "Practical Real-Time Strategies
  * for Accurate Indirect Occlusion", 2016): for each of a few slices through the
@@ -24,7 +22,7 @@ export const OCCLUSION_WGSL = /* wgsl */ `
 @group(0) @binding(1) var depthTex: texture_depth_multisampled_2d;
 // dofU[2] = (projA, projB): the same z-buffer inversion the composite uses.
 @group(0) @binding(2) var<uniform> dofU: array<vec4f, 3>;
-// aoU[0] = (distance in world units, _, _, _); aoU[1] = (tanHalfFov·aspect, tanHalfFov, width, height).
+// aoU[0] = (distance in world units, strength, _, _); aoU[1] = (tanHalfFov·aspect, tanHalfFov, width, height).
 @group(0) @binding(3) var<uniform> aoU: array<vec4f, 2>;
 
 struct VsOut { @builtin(position) pos: vec4f };
@@ -58,10 +56,8 @@ const STEPS: i32 = 8;
 
 @fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   let c = vec2i(pos.xy);
-  // the mark: aux .b's top bit, then three bits of strength (nodes.ts rz_aux_mark)
-  let mark = u32(textureLoad(maskTex, c, 0).b * 255.0 + 0.5);
-  if (mark < 128u) { discard; }
-  let strength = f32(((mark >> 4u) & 7u) + 1u) / 8.0;
+  // .b's low bit: a model surface that takes occlusion (nodes.ts rz_aux_mark).
+  if ((u32(textureLoad(maskTex, c, 0).b * 255.0 + 0.5) & 1u) == 0u) { discard; }
   let s = size();
   let P = viewPos(c);
   let V = normalize(-P);
@@ -121,13 +117,12 @@ const STEPS: i32 = 8;
     let sinN = sin(n);
     vis += projLen * 0.25 * ((cosN + 2.0 * h0 * sinN - cos(2.0 * h0 - n)) + (cosN + 2.0 * h1 * sinN - cos(2.0 * h1 - n)));
   }
-  // CALIBRATED against EEVEE's own Ambient Occlusion node (a render of the
-  // node alone, per material, means and darkest tenths): a depth buffer is a
-  // solid heightfield, where EEVEE takes what it finds for thin and lets most
-  // of the sky back in behind it, so its answer is this one's fourth root.
-  let open = pow(saturate(vis / f32(SLICES)), 0.25);
-  // as a Mix node's Multiply at this factor: 1 − f + f·AO
-  let ao = 1.0 - strength + strength * open;
+  // STRENGTH IS AN EXPONENT: 0 leaves the pixel as it was, 1 is the integral
+  // as measured. A depth buffer is a solid heightfield, where a path tracer
+  // takes what it finds for thin and lets most of the sky back in behind it:
+  // measured against EEVEE's own Ambient Occlusion node (a render of the node
+  // alone, per material), its answer is this one's fourth root, 0.25 here.
+  let ao = pow(saturate(vis / f32(SLICES)), aoU[0].y);
   return vec4f(ao, ao, ao, 1.0);
 }
 `

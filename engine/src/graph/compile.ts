@@ -336,11 +336,10 @@ export function compileGraph(graph: ShaderGraph, opts: CompileOptions = {}): Com
 
   // Peephole canonicalizations — fire only on plain literals (unexposed, unlinked),
   // reproducing the hand-written Safari specializations.
-  // The surface: the output node, read through any `subsurface` or
-  // `ambient_occlusion` on the way (each passes its colour on untouched and
-  // only marks the pixel for its screen-space pass).
+  // The surface: the output node, read through any `subsurface` on the way
+  // (it passes its colour on untouched and only marks the pixel for its pass).
   let surfaceId = out.node
-  for (let hop = 0; hop < 8 && (nodes.get(surfaceId)?.type === "subsurface" || nodes.get(surfaceId)?.type === "ambient_occlusion"); hop++) {
+  for (let hop = 0; hop < 8 && nodes.get(surfaceId)?.type === "subsurface"; hop++) {
     const from = incoming.get(`${surfaceId}.color`)
     if (!from) break
     surfaceId = from.node

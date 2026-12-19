@@ -792,6 +792,25 @@ export type DepthOfFieldOptions = {
   quality: "performance" | "balanced" | "cinematic"
 }
 
+/**
+ * Screen-space ambient occlusion over the whole scene: surfaces darken where
+ * they close each other in (a collar on a shirt, an arm against the body, the
+ * inside of the hair), so joins stop reading as one flat tone. Every model
+ * surface takes it, as Blender's does; the ground, outlines and particles
+ * take none. Off, it costs nothing; on, one screen pass over the models' pixels.
+ */
+export type AmbientOcclusionOptions = {
+  enabled: boolean
+  /** 0–1, an exponent on the measured openness: 0 changes nothing, 0.25 is
+   *  what Blender's Ambient Occlusion node gives, 1 the integral as measured. */
+  strength: number
+  /** How far a surface looks for what closes it in, engine units. 12.5 is a
+   *  metre, Blender's default. */
+  distance: number
+}
+
+export const DEFAULT_AMBIENT_OCCLUSION_OPTIONS: AmbientOcclusionOptions = { enabled: false, strength: 0.5, distance: 12.5 }
+
 export const DEFAULT_DEPTH_OF_FIELD_OPTIONS: DepthOfFieldOptions = {
   enabled: false,
   focusMode: "auto",
@@ -2667,8 +2686,9 @@ export class Engine {
    *        un-premultiply color for tonemap and to produce the canvas-drawable alpha used by
    *        the premultiplied alphaMode compositor (so the page background still shows through
    *        cleared / edge-faded regions like before).
-   *   .b — subsurface strength, set by a graph's `subsurface` node and 0 everywhere
-   *        else; the scattering pass reads it to find skin (passes/subsurface.ts).
+   *   .b — eight bits (nodes.ts rz_aux_mark): the high seven are the subsurface
+   *        strength a graph's `subsurface` node set, which the scattering pass
+   *        reads to find skin; the low one marks what ambient occlusion darkens.
    *  rgba8unorm at 4× MSAA is 16 bytes/texel; it never leaves tile memory (storeOp
    *  discard), only its single-sample resolve does. */
   private static readonly BLOOM_MASK_FORMAT: GPUTextureFormat = "rgba8unorm"
@@ -3310,13 +3330,12 @@ export class Engine {
   private sssUniformX: GPUBuffer | null = null
   private sssUniformY: GPUBuffer | null = null
   private readonly sssUniformData = new Float32Array(8)
-  // Screen-space ambient occlusion (passes/occlusion.ts), for the pixels a
-  // graph's `ambient_occlusion` node marked.
+  // Screen-space ambient occlusion (passes/occlusion.ts), a scene setting.
   private aoPipeline: GPURenderPipeline | null = null
   private aoUniform: GPUBuffer | null = null
   private aoBindGroup: GPUBindGroup | null = null
   private aoBindKey: GPUTextureView | null = null
-  private aoDistance = 12.5
+  private ambientOcclusion: AmbientOcclusionOptions = { ...DEFAULT_AMBIENT_OCCLUSION_OPTIONS }
   // Model pipelines' descriptors, and the single-sided twins built from them —
   // one per pipeline per view (see sidedPipeline).
   private readonly pipelineDescs = new WeakMap<GPURenderPipeline, GPURenderPipelineDescriptor>()
@@ -8346,24 +8365,26 @@ fn neutral(color: vec3f) -> vec3f {
     return false
   }
 
-  /** Whether any installed style group routes through an `ambient_occlusion`
-   *  node — the pass, and the depth it reads, cost nothing otherwise. */
+  /** The pass, and the depth it reads, cost nothing while the setting is off. */
   private occlusionInUse(): boolean {
-    for (const inst of this.modelInstances.values()) {
-      for (const g of inst.styleGroups.values()) {
-        if (g.group.materials.length && g.group.graph.nodes.some((n) => n.type === "ambient_occlusion")) return true
-      }
+    return this.ambientOcclusion.enabled && this.ambientOcclusion.strength > 0
+  }
+
+  /** The scene's ambient occlusion (see AmbientOcclusionOptions). Off by default. */
+  setAmbientOcclusion(patch: Partial<AmbientOcclusionOptions>): void {
+    const a = { ...this.ambientOcclusion, ...patch }
+    this.ambientOcclusion = {
+      enabled: !!a.enabled,
+      strength: Number.isFinite(a.strength) ? Math.min(1, Math.max(0, a.strength)) : this.ambientOcclusion.strength,
+      distance: Number.isFinite(a.distance) && a.distance > 0 ? a.distance : this.ambientOcclusion.distance,
     }
-    return false
   }
 
-  /** How far the `ambient_occlusion` node looks for what closes a surface in,
-   *  in engine units. 12.5 by default: a metre, Blender's own default. */
-  setOcclusionDistance(distance: number): void {
-    if (Number.isFinite(distance) && distance > 0) this.aoDistance = distance
+  getAmbientOcclusion(): AmbientOcclusionOptions {
+    return { ...this.ambientOcclusion }
   }
 
-  /** The `ambient_occlusion` node's pass: the marked pixels (aux .b's top half)
+  /** The occlusion pass: the model pixels that take it (aux .b's low bit)
    *  multiplied in the HDR resolve by how open they are. See passes/occlusion.ts. */
   private renderOcclusion(encoder: GPUCommandEncoder): void {
     if (!this.device || !this.occlusionInUse()) return
@@ -8410,7 +8431,7 @@ fn neutral(color: vec3f) -> vec3f {
     this.device.queue.writeBuffer(
       this.aoUniform,
       0,
-      new Float32Array([this.aoDistance, 0, 0, 0, tanY * this.camera.aspect, tanY, this.hdrResolveTexture.width, this.hdrResolveTexture.height]),
+      new Float32Array([this.ambientOcclusion.distance, this.ambientOcclusion.strength, 0, 0, tanY * this.camera.aspect, tanY, this.hdrResolveTexture.width, this.hdrResolveTexture.height]),
     )
     const pass = encoder.beginRenderPass({
       label: "ambient occlusion",
