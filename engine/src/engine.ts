@@ -3322,6 +3322,11 @@ export class Engine {
    *  map the scene does not have reads lit. */
   private nativeNoShadowView: GPUTextureView | null = null
   private trailAccum = 0
+  /** The clock the recorded paths keep: the scene clock, less every frame the
+   *  transport held still (see advanceTrailClock). */
+  private trailClock = 0
+  /** The transport time on the last frame, to tell a paused frame. */
+  private trailTransport = Number.NaN
   /** Trail samples owed this frame, computed once so every trail on every
    *  character samples in lockstep and their paths stay comparable. */
   private trailDue = 0
@@ -20638,14 +20643,12 @@ fn neutral(color: vec3f) -> vec3f {
       this.rebuildFieldBindGroup()
       this.worldBindingsDirty = !(perFrame && composite)
     }
-    // The scene clock, and the only clock a trail may sample on: renderFrame()
+    // The scene clock. The paths sample on it too, less a paused transport
+    // (advanceTrailClock): renderFrame()
     // drives offline export with an exact per-frame delta, so a path recorded
     // against this is reproducible where one recorded against wall time is not.
     this.sceneClock += deltaTime
     this.frameDelta = deltaTime
-    this.trailAccum += deltaTime
-    this.trailDue = Math.floor(this.trailAccum / TRAIL_DT)
-    this.trailAccum -= this.trailDue * TRAIL_DT
     const tFrame = performance.now()
     this.frameAnimMsRaw = 0
     this.framePhysicsMsRaw = 0
@@ -20733,6 +20736,7 @@ fn neutral(color: vec3f) -> vec3f {
     // Before the cast is written, which carries every subject's dissolve to the
     // effects reading it.
     this.evaluateDissolves()
+    this.advanceTrailClock(deltaTime)
     this.updateCameraUniforms()
     this.updateShadowLightVP()
 
@@ -23710,6 +23714,37 @@ fn neutral(color: vec3f) -> vec3f {
     this.castData.fill(0, CAST_SUBJECT_VEC4S * 4)
   }
 
+  /**
+   * Move the paths' clock, or hold it. A paused transport freezes the pose, the
+   * effects' clocks and their particle pools (simHeld); the paths have to hold
+   * with them. Recorded on the scene clock, which runs on through a pause, they
+   * kept sampling the still hand and ageing the old samples, so anything that
+   * read where the hand was a moment ago (a ribbon, a blast placed on the
+   * path) saw it come to rest and faded out while everything else stood still.
+   *
+   * Held only when a cast member has a clip and the transport did not move: a
+   * model with no motion (posed, or driven by physics alone) records as before.
+   * After the models update, so the transport read is this frame's.
+   */
+  private advanceTrailClock(deltaTime: number): void {
+    const transport = this.transportTime()
+    const held = transport === this.trailTransport && this.castHasClip()
+    this.trailTransport = transport
+    const dt = held ? 0 : deltaTime
+    this.trailClock += dt
+    this.trailAccum += dt
+    this.trailDue = Math.floor(this.trailAccum / TRAIL_DT)
+    this.trailAccum -= this.trailDue * TRAIL_DT
+  }
+
+  private castHasClip(): boolean {
+    for (const inst of this.modelInstances.values()) {
+      if (inst.isStage || inst.isPlane || inst.isProp) continue
+      if (inst.model.getAnimationProgress().duration > 0) return true
+    }
+    return false
+  }
+
   private writeTrail(model: string, slot: number, n: number, pos: Vec3, cd: Float32Array, anchorBase: number, step?: number): void {
     const key = `${model}\u0000${slot}`
     let ring = this.anchorTrail.get(key)
@@ -23727,7 +23762,7 @@ fn neutral(color: vec3f) -> vec3f {
       const dx = pos.x - ring.pos[0]
       const dy = pos.y - ring.pos[1]
       const dz = pos.z - ring.pos[2]
-      const dt = Math.max(1 / 120, this.sceneClock - ring.t[0])
+      const dt = Math.max(1 / 120, this.trailClock - ring.t[0])
       if (Math.hypot(dx, dy, dz) / dt > 50) {
         ring.pos.length = 0
         ring.t.length = 0
@@ -23749,18 +23784,18 @@ fn neutral(color: vec3f) -> vec3f {
         ring.pos[0] = pos.x
         ring.pos[1] = pos.y
         ring.pos[2] = pos.z
-        ring.t[0] = this.sceneClock
+        ring.t[0] = this.trailClock
       } else {
         // keep the head where it is as a point (live) or start a new head
         if (live) {
           ring.pos[0] = pos.x
           ring.pos[1] = pos.y
           ring.pos[2] = pos.z
-          ring.t[0] = this.sceneClock
+          ring.t[0] = this.trailClock
           ring.live = false
         } else {
           ring.pos.unshift(pos.x, pos.y, pos.z)
-          ring.t.unshift(this.sceneClock)
+          ring.t.unshift(this.trailClock)
           ring.live = !(far && this.trailDue > 0)
         }
         if (ring.t.length > TRAIL_SAMPLES) {
@@ -23780,7 +23815,7 @@ fn neutral(color: vec3f) -> vec3f {
       // honest — each sample carries its true timestamp, and the spline and the
       // central-difference weight exist to handle uneven spacing.
       ring.pos.unshift(pos.x, pos.y, pos.z)
-      ring.t.unshift(this.sceneClock)
+      ring.t.unshift(this.trailClock)
       if (ring.t.length > TRAIL_SAMPLES) {
         ring.t.length = TRAIL_SAMPLES
         ring.pos.length = TRAIL_SAMPLES * 3
@@ -23794,7 +23829,7 @@ fn neutral(color: vec3f) -> vec3f {
       cd[base + i * 4] = ring.pos[i * 3]
       cd[base + i * 4 + 1] = ring.pos[i * 3 + 1]
       cd[base + i * 4 + 2] = ring.pos[i * 3 + 2]
-      cd[base + i * 4 + 3] = this.sceneClock - ring.t[i]
+      cd[base + i * 4 + 3] = this.trailClock - ring.t[i]
     }
     // The count rides in the anchor's spare lane, so rzTrailCount is one read.
     cd[anchorBase + 11] = count
