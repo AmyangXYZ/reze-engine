@@ -200,7 +200,9 @@ import type {
   GroupDiagnostic,
   GroupImageSource,
   StyleGroup,
+  StyleParamValue,
 } from "./graph/style-group"
+import { isStyleColor, sameStyleParams } from "./graph/style-group"
 import { DEFAULT_GRAPH } from "./graph/presets/default"
 import { parseDirectives, stripDirectives, type EffectDirectives, type EffectParamDecl } from "./shaders/directives"
 import { UNLIT_GRAPH } from "./graph/presets/unlit"
@@ -21317,26 +21319,44 @@ fn neutral(color: vec3f) -> vec3f {
       // gone refuses it, and remembering a value that never reached the GPU
       // would mean never trying again — the track would go quiet permanently
       // instead of resuming when the group comes back.
-      if (this.setStyleParam(track.modelName, track.groupId, track.paramId, v)) track.last = v
+      if (this.writeStyleParam(track.modelName, track.groupId, track.paramId, v)) track.last = v
     }
   }
 
-  setStyleParam(
-    modelName: string,
-    groupId: string,
-    paramId: string,
-    value: number | [number, number, number],
-  ): boolean {
+  /**
+   * One style dial, at once: no recompile, one uniform write. The style twin of
+   * setEffectParam.
+   *
+   * The value is KEPT on the group (`StyleGroup.params`), so the next install
+   * of it — a re-apply, a graph edit, a lamp added — writes it again instead of
+   * the graph's default, and getStyleGroups reports it. A dial a track owns
+   * (setStyleParamTrack) is the track's: a plain value is refused, as an
+   * effect's keyed dial refuses one, or it would stick until the next key.
+   */
+  setStyleParam(modelName: string, groupId: string, paramId: string, value: StyleParamValue): boolean {
+    if (this.paramTracks.has(`${modelName}\u0000${groupId}\u0000${paramId}`)) return false
+    if (!this.writeStyleParam(modelName, groupId, paramId, value)) return false
+    const install = this.modelInstances.get(modelName)!.styleGroups.get(groupId)!
+    // A copy: the group object is the host's, and is not ours to mutate — nor is
+    // its array, which the host may reuse for the next value.
+    const kept: StyleParamValue = typeof value === "number" ? value : [value[0], value[1], value[2]]
+    install.group = { ...install.group, params: { ...install.group.params, [paramId]: kept } }
+    return true
+  }
+
+  /** The uniform write alone, for a dial and for a track. False when the group
+   *  or the param is not there, or the value is not of the param's kind. */
+  private writeStyleParam(modelName: string, groupId: string, paramId: string, value: StyleParamValue): boolean {
     const install = this.modelInstances.get(modelName)?.styleGroups.get(groupId)
     const styleSlot = install?.slotMap.find((s) => s.id === paramId)
     if (!install || !styleSlot) return false
     if (styleSlot.kind === "float") {
-      if (typeof value !== "number") return false
+      if (typeof value !== "number" || !Number.isFinite(value)) return false
       const offset = styleSlot.vec4Index * 16 + ["x", "y", "z", "w"].indexOf(styleSlot.component!) * 4
       this.device.queue.writeBuffer(install.uniformBuffer, offset, new Float32Array([value]))
     } else {
-      if (typeof value === "number") return false
-      this.device.queue.writeBuffer(install.uniformBuffer, styleSlot.vec4Index * 16, new Float32Array(value))
+      if (!isStyleColor(value)) return false
+      this.device.queue.writeBuffer(install.uniformBuffer, styleSlot.vec4Index * 16, new Float32Array(value.slice(0, 3)))
     }
     return true
   }
@@ -22214,7 +22234,15 @@ fn neutral(color: vec3f) -> vec3f {
     })
     const existing = inst.styleGroups.get(group.id)
     if (existing && existing.signature === signature) {
-      existing.group = group // refresh def (label/materials) without recompiling
+      // Refresh the def (label/materials) without recompiling — and its dial
+      // values, which the signature leaves out because turning one is a
+      // uniform write, never a compile.
+      const dialsMoved = !sameStyleParams(existing.group.params, group.params)
+      existing.group = group
+      if (dialsMoved) {
+        this.writeGroupDefaults(existing.uniformBuffer, group, existing.slotMap)
+        this.invalidateParamTracks(inst.name, group.id)
+      }
       return { ok: true, diagnostics: [], slotMap: existing.slotMap }
     }
 
@@ -22465,9 +22493,13 @@ fn neutral(color: vec3f) -> vec3f {
       const param = group.graph.params?.find((p) => p.id === styleSlot.id)
       if (!param) continue
       const base = styleSlot.vec4Index * 4
-      // The value the compiler inlined: a slider with no default of its own
-      // starts from its socket's literal, and must not take the scene down.
-      const start = paramStart(group.graph, param)
+      // The group's own value first (StyleGroup.params), when it is of the
+      // param's kind; else the value the compiler inlined: a slider with no
+      // default of its own starts from its socket's literal, and must not take
+      // the scene down.
+      const own = group.params?.[param.id]
+      const fits = styleSlot.kind === "float" ? typeof own === "number" && Number.isFinite(own) : isStyleColor(own)
+      const start = fits ? own : paramStart(group.graph, param)
       if (styleSlot.kind === "float" && typeof start === "number") {
         data[base + ["x", "y", "z", "w"].indexOf(styleSlot.component!)] = start
       } else if (styleSlot.kind === "color" && Array.isArray(start)) {

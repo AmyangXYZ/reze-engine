@@ -78,6 +78,44 @@ export type StyleGroup = {
    * A material with no entry falls back to `images`, and then to 1×1 white.
    */
   imagesByMaterial?: Record<string, (GroupImage | GroupImageSource | null)[]>
+  /**
+   * The group's own dial values, by the graph's exposed param id: a number for
+   * a float, `[r, g, b]` (linear) for a colour. The style twin of an effect's
+   * `params`.
+   *
+   * They belong to the GROUP, not the graph. The graph stays the published one
+   * (so a host can still recognise it by value), and two groups wearing it
+   * differ only in what they turn: the hair and the coat on one Flat Colour,
+   * each in its own colour. A param with no entry starts where the graph says
+   * (its `default`, else its socket's literal), and an entry for a param the
+   * graph does not expose, or of the wrong kind, is ignored.
+   *
+   * Written whenever the group is installed, recompiled or not, so they survive
+   * a graph edit, a lamp change and a re-apply. `setStyleParam` keeps this
+   * record current: `getStyleGroups` returns what is on screen.
+   */
+  params?: Record<string, StyleParamValue>
+}
+
+/** One style dial's value: a float, or a linear `[r, g, b]` colour. */
+export type StyleParamValue = number | [number, number, number]
+
+/** A colour dial's value: three finite numbers (a fourth, if sent, is ignored). */
+export const isStyleColor = (v: unknown): v is [number, number, number] =>
+  Array.isArray(v) && v.length >= 3 && v.slice(0, 3).every((x) => typeof x === "number" && Number.isFinite(x))
+
+/** Two groups' dial records hold the same values. By key, not by JSON text: a
+ *  host's record may come back from a store that reorders keys (Postgres
+ *  jsonb), and the same dials in another order are not a change. */
+export const sameStyleParams = (a?: Record<string, StyleParamValue>, b?: Record<string, StyleParamValue>): boolean => {
+  const ka = Object.keys(a ?? {})
+  if (ka.length !== Object.keys(b ?? {}).length) return false
+  return ka.every((k) => {
+    const x = a![k]
+    const y = b?.[k]
+    if (typeof x === "number" || typeof y === "number") return x === y
+    return Array.isArray(x) && Array.isArray(y) && x.length === y.length && x.every((c, i) => c === y[i])
+  })
 }
 
 export type GroupImageSource = ImageBitmap | HTMLImageElement | HTMLCanvasElement

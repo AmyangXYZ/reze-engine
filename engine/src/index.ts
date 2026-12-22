@@ -96,6 +96,7 @@ export { NODE_REGISTRY, type NodeSpec, type SockT } from "./graph/registry"
 export { RENDER_CLASSES, type RenderClass, type AlphaMode, type StyleBlend, type RenderClassInfo } from "./graph/render-class"
 export type {
   StyleGroup,
+  StyleParamValue,
   GroupImage,
   GroupImageSource,
   GroupDiagnostic,
