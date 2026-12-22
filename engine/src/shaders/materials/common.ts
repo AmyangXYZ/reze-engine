@@ -347,10 +347,22 @@ struct ProbeUniforms {
   center: vec4f,
   boxMin: vec4f,
   boxMax: vec4f,
+  // A stage's flat mirror (Engine.setMaterialMirror): the camera folded
+  // through its plane, times the projection — where a point of the plane finds
+  // its reflection in mirrorTex; the plane (normal, offset); and (on, the
+  // target's last mip, how thick a slab about the plane counts as on it, 0).
+  mirrorVP: mat4x4f,
+  mirrorPlane: vec4f,
+  mirror: vec4f,
 };
 // A cube, GGX-prefiltered down its mips — see rzProbeSpecular in nodes.ts.
 @group(0) @binding(11) var probeCube: texture_cube<f32>;
 @group(0) @binding(12) var<uniform> probe: ProbeUniforms;
+// The planar reflection (the mirror pass's resolve, mipped) and its coverage
+// in .g — see rzPlanarSpecular in nodes.ts. A 1x1 stand-in while no stage
+// material is a mirror, and in the mirror pass itself, which is drawing them.
+@group(0) @binding(13) var mirrorTex: texture_2d<f32>;
+@group(0) @binding(14) var mirrorMask: texture_2d<f32>;
 
 /**
  * How much of the cast stands between this point and the stage's shadow

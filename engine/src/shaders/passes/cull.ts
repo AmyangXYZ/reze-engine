@@ -141,6 +141,9 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
   let castsShadow = (dm.flags & DRAW_CASTS_SHADOW) != 0u;
   cameraArgs[i * 5u + 1u] = select(0u, 1u, (inCamera || off) && shown && graph && toCamera);
   shadowArgs[i * 5u + 1u] = select(0u, 1u, ((inLight && castsShadow) || off) && shown);
-  mirrorArgs[i * 5u + 1u] = select(0u, 1u, (inMirror || off) && shown && graph);
+  // bit 3: kept out of the mirror alone — the stage's own mirror surface,
+  // which lies in the plane and would cover everything it reflects.
+  let toMirror = (hidden[i] & 8u) == 0u;
+  mirrorArgs[i * 5u + 1u] = select(0u, 1u, (inMirror || off) && shown && graph && toMirror);
 }
 `

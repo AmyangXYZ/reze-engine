@@ -1701,6 +1701,42 @@ fn rz_box_project(d: vec3f, p: vec3f, bmin: vec3f, bmax: vec3f, c: vec3f) -> vec
 }
 
 /**
+ * A flat mirror's reflection (Engine.setMaterialMirror): still water, a
+ * polished floor. The scene was drawn again from the camera folded through
+ * the plane, so this point's own position through that camera is the texel
+ * its reflection landed on — exact, where a probe is a blur from somewhere
+ * else.
+ *
+ * Everything else stays the material's: its Fresnel weighs this, its
+ * roughness picks how soft (the target's mips, on the probe's own curve), and
+ * its normal BREAKS the picture — a ripple leans the reflected ray off the
+ * flat mirror's, and the lookup slides along the plane by that lean, as far
+ * as a ray leaving at that angle travels before it meets something
+ * (RZ_PLANAR_REACH, nearer the eye less: a ripple under the camera is small
+ * on screen).
+ *
+ * Where the pass drew nothing the ray left the scene: the sky, from the world.
+ */
+const RZ_PLANAR_REACH: f32 = 25.0;
+fn rzPlanarSpecular(dir: vec3f, wp: vec3f, r: f32) -> vec3f {
+  let toEye = camera.viewPos - wp;
+  let v = normalize(toEye);
+  let pn = probe.mirrorPlane.xyz * sign(dot(v, probe.mirrorPlane.xyz));
+  let d = normalize(dir);
+  let lean = d - reflect(-v, pn);
+  let slide = lean - pn * dot(lean, pn);
+  let reach = min(length(toEye) * 0.5, RZ_PLANAR_REACH);
+  let mc = probe.mirrorVP * vec4f(wp + slide * reach, 1.0);
+  let mndc = mc.xy / max(mc.w, 1e-6);
+  let muv = clamp(vec2f(mndc.x * 0.5 + 0.5, 0.5 - mndc.y * 0.5), vec2f(0.0), vec2f(1.0));
+  let lod = min(r * (1.7 - 0.7 * r) * 6.0, probe.mirror.y);
+  let refl = textureSampleLevel(mirrorTex, diffuseSampler, muv, lod).rgb;
+  let cov = saturate(textureSampleLevel(mirrorMask, diffuseSampler, muv, lod).g);
+  // premultiplied by its coverage already: the sky shows through the rest
+  return refl + rzWorldSpecularLod(d, r, 1.0) * (1.0 - cov);
+}
+
+/**
  * The scene's reflection: the stage's own reflection probe where the engine
  * captured one (Engine reflection probe — rendered from the stage's middle,
  * GGX-prefiltered, box-projected to the stage's bounds, or a local probe's own
@@ -1712,6 +1748,9 @@ fn rz_box_project(d: vec3f, p: vec3f, bmin: vec3f, bmax: vec3f, c: vec3f) -> vec
  */
 fn rzProbeSpecular(dir: vec3f, wp: vec3f, roughness: f32) -> vec3f {
   let r = clamp(roughness, 0.0, 1.0);
+  if (probe.mirror.x > 0.5 && abs(dot(probe.mirrorPlane.xyz, wp) + probe.mirrorPlane.w) < probe.mirror.z) {
+    return rzPlanarSpecular(dir, wp, r);
+  }
   if (probe.boxMin.w < 0.5) { return rzWorldSpecularLod(dir, r, 1.0); }
   // A local probe (boxMax.w 1) holds only its box: past it, the sky.
   let outside = any(wp <= probe.boxMin.xyz) || any(wp >= probe.boxMax.xyz);

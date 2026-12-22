@@ -161,3 +161,73 @@ export function buildMirrorCamera(
   out[36] = camera[36]
   return out
 }
+
+/**
+ * Bring a mirror camera's NEAR PLANE onto the mirror, so the pass draws only
+ * what stands on the viewer's side of it.
+ *
+ * A floor has nothing under it; a lake does — its bed, the feet of its rocks,
+ * the piles of a pier — and from the folded camera those are NEARER than what
+ * the water reflects, so they drew over it. Every pipeline in the pass would
+ * need a clip of its own, the depth prepass included; the projection is the
+ * one place they all pass through (Lengyel's oblique frustum).
+ *
+ * `block` is the mirror's camera uniform (view at 0, projection at 16,
+ * column-major). `plane` is the world plane (normal, offset) and `side` the
+ * sign of the real eye's side of it; `lift` moves the cut that far behind the
+ * mirror, so what stands exactly in it is kept. Depth in the pass is then
+ * measured from the mirror: right for its own depth test, and for nothing
+ * that linearises it with the main projection's pair.
+ */
+export function clipMirrorCameraAtPlane(
+  block: Float32Array,
+  plane: ArrayLike<number>,
+  side: number,
+  lift: number,
+  reversedZ: boolean,
+): void {
+  const v = block
+  const nx = plane[0] * side, ny = plane[1] * side, nz = plane[2] * side
+  const d = plane[3] * side + lift
+  // The plane in the mirror camera's view space: its normal through the view's
+  // rotation (orthonormal, a reflection included), its offset from a point of it.
+  const cx = v[0] * nx + v[4] * ny + v[8] * nz
+  const cy = v[1] * nx + v[5] * ny + v[9] * nz
+  const cz = v[2] * nx + v[6] * ny + v[10] * nz
+  const px = -d * nx, py = -d * ny, pz = -d * nz
+  const vx = v[0] * px + v[4] * py + v[8] * pz + v[12]
+  const vy = v[1] * px + v[5] * py + v[9] * pz + v[13]
+  const vz = v[2] * px + v[6] * py + v[10] * pz + v[14]
+  const cw = -(cx * vx + cy * vy + cz * vz)
+  // The camera must be behind the cut, or there is no frustum to keep.
+  if (!(cw < 0)) return
+  const P = 16
+  const m0 = v[P + 0], m5 = v[P + 5], m10 = v[P + 10], m14 = v[P + 14], m11 = v[P + 11]
+  if (!(Math.abs(m0) > 1e-9) || !(Math.abs(m5) > 1e-9) || !(Math.abs(m11) > 1e-9)) return
+  // The far plane's corner on the plane's side: where z_clip meets its far
+  // value (w, or 0 in reversed depth) along the frustum's edge.
+  const k = reversedZ ? 0 : 1
+  const fwd = Math.sign(m11)
+  const t = -m14 / (fwd * (m10 - k * m11))
+  if (!(t > 0) || !Number.isFinite(t)) return
+  const qx = (Math.sign(cx) * t) / m0
+  const qy = (Math.sign(cy) * t) / m5
+  const qz = fwd * t
+  const cq = cx * qx + cy * qy + cz * qz + cw
+  if (!(Math.abs(cq) > 1e-9)) return
+  const a = (m11 * qz) / cq
+  // Row 2 (z_clip): the near plane IS the cut. z ≥ 0 keeps a·C·p ≥ 0; in
+  // reversed depth z ≤ w does, so the row is w's own minus it.
+  const r = [a * cx, a * cy, a * cz, a * cw]
+  if (reversedZ) {
+    v[P + 2] = v[P + 3] - r[0]
+    v[P + 6] = v[P + 7] - r[1]
+    v[P + 10] = v[P + 11] - r[2]
+    v[P + 14] = v[P + 15] - r[3]
+  } else {
+    v[P + 2] = r[0]
+    v[P + 6] = r[1]
+    v[P + 10] = r[2]
+    v[P + 14] = r[3]
+  }
+}

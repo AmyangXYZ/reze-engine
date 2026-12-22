@@ -56,7 +56,7 @@ import { gameDir, unityFrameGlobals } from "./unity/globals"
 import { outlineMaxOffsetMultiplier, towardMatrix } from "./unity/character"
 import { sameValue, type NativeValue } from "./unity/host"
 import { SHADOW_ATLAS_SIZE, SHADOW_CASCADES, buildShadowCascades, cascadeSpheres, castCascades, type ShadowBounds, type ShadowView } from "./shadow-cascades"
-import { REFLECTION_DEBUG_WGSL, buildMirrorCamera, planeFromPointNormal } from "./reflection"
+import { REFLECTION_DEBUG_WGSL, buildMirrorCamera, clipMirrorCameraAtPlane, planeFromPointNormal } from "./reflection"
 import {
   MIRROR_DOWNSAMPLE_WGSL,
   MIRROR_MASK_DOWNSAMPLE_WGSL,
@@ -3113,7 +3113,70 @@ export class Engine {
   private reflectionDebugBindGroupLayout: GPUBindGroupLayout | null = null
   private reflectionDebugBindGroup: GPUBindGroup | null = null
   private get reflectionActive(): boolean {
-    return this.reflectionDebug || this.groundMirror > 0 || this.mirrorSurface !== null
+    return this.reflectionDebug || this.groundMirror > 0 || this.mirrorSurface !== null || this.stageMirrorPlane() !== null
+  }
+  /** The stage material that is a flat mirror (setMaterialMirror), or null. */
+  private stageMirror: { modelName: string; materialName: string } | null = null
+  private stageMirrorPlaneData = new Float32Array(4)
+  /** The mirror block of the probe uniforms, as last written to the camera's
+   *  copy and to the mirror pass's: mirrorVP (16), plane (4), flags (4). */
+  private stageMirrorData = new Float32Array(24)
+  private stageMirrorWritten = false
+  /** The probe uniforms the mirror pass reads: the probe's own, and the mirror
+   *  block off — the pass is drawing the picture that block points at. */
+  private probeMirrorBuffer!: GPUBuffer
+  /** How thick a slab about the plane counts as lying in it, world units. */
+  private static readonly STAGE_MIRROR_SLAB = 0.05
+
+  /**
+   * The plane of the stage's mirror material, world space, facing up its own
+   * normal: the middle of its box along the box's thinnest axis, through the
+   * model's placement. Null with no mirror set, while its model is away, or
+   * when the material is no flat sheet (thicker than a hundredth of its span).
+   */
+  private stageMirrorPlane(): Float32Array | null {
+    const sm = this.stageMirror
+    if (!sm) return null
+    const inst = this.modelInstances.get(sm.modelName)
+    if (!inst || !inst.model.drawn) return null
+    const draw = inst.drawCalls.find((d) => d.materialName === sm.materialName)
+    const b = draw?.bounds
+    if (!b || b.length < 6 || !(b[0] <= b[3])) return null
+    const ext = [b[3] - b[0], b[4] - b[1], b[5] - b[2]]
+    const axis = ext[0] <= ext[1] && ext[0] <= ext[2] ? 0 : ext[1] <= ext[2] ? 1 : 2
+    const span = Math.max(ext[0], ext[1], ext[2])
+    if (!(span > 0) || ext[axis] > span * 0.01) return null
+    const m = inst.model
+    const n = new Vec3(axis === 0 ? 1 : 0, axis === 1 ? 1 : 0, axis === 2 ? 1 : 0)
+    const c = new Vec3(((b[0] + b[3]) / 2) * m.scale, ((b[1] + b[4]) / 2) * m.scale, ((b[2] + b[5]) / 2) * m.scale)
+    Quat.rotateVecInto(m.rotation, n, n)
+    Quat.rotateVecInto(m.rotation, c, c)
+    return planeFromPointNormal(c.x + m.position.x, c.y + m.position.y, c.z + m.position.z, n.x, n.y, n.z, this.stageMirrorPlaneData)
+  }
+
+  /**
+   * Make a stage's flat material a MIRROR of the scene, or stop.
+   *
+   * Still water, a polished floor. The material keeps its own look — colour,
+   * Fresnel, roughness, normal map — and only where its reflection comes from
+   * changes: the scene drawn again from the camera folded through its plane
+   * (the reflection pass the floor and the Mirror effect use), in place of the
+   * sky or the probe's soft capture. Whatever else lies in that plane reflects
+   * the same picture; what stands behind it is cut from it.
+   *
+   * ONE at a time, the last set: there is one reflection target. A placed
+   * Mirror effect takes the plane while it shows.
+   */
+  setMaterialMirror(modelName: string, materialName: string, on: boolean): void {
+    const is = this.stageMirror?.modelName === modelName && this.stageMirror.materialName === materialName
+    if (on === is) return
+    this.stageMirror = on ? { modelName, materialName } : null
+    this.writeCullHidden(true)
+  }
+
+  /** The stage's mirror material, or null. */
+  getMaterialMirror(): { modelName: string; materialName: string } | null {
+    return this.stageMirror ? { ...this.stageMirror } : null
   }
   private cullFrustaBuffer: GPUBuffer | null = null
   // 18 planes (camera, shadow, mirror) x 16 bytes, then the counts vec4u.
@@ -4403,6 +4466,8 @@ export class Engine {
         { binding: 10, resource: this.castShadowView },
         { binding: 11, resource: this.probeFallbackView },
         { binding: 12, resource: { buffer: this.probeOffBuffer } },
+        { binding: 13, resource: this.aoOpenView },
+        { binding: 14, resource: this.aoOpenView },
       ],
     })
 
@@ -5256,6 +5321,8 @@ fn neutral(color: vec3f) -> vec3f {
     // its stand-ins); rebind both, and re-record the bundles that hold them.
     this.buildGroundBindGroup()
     this.buildMirrorSurfaceBindGroup()
+    // The camera's materials bind the resolve too (a stage's mirror material).
+    this.rebuildPerFrameBindGroups()
     this.bundlesDirty = true
   }
 
@@ -5480,14 +5547,38 @@ fn neutral(color: vec3f) -> vec3f {
 
   /** Refold the live camera with the reflection — a copy and a handful of
    *  sign flips; cheap enough to run every frame a mirror is on. */
+  /** The mirror block of the probe uniforms, for the camera's materials: on
+   *  while a stage material owns the reflection plane this frame. */
+  private writeStageMirror(on: boolean): void {
+    if (!this.probeUniformBuffer) return
+    if (!on && !this.stageMirrorWritten) return
+    const d = this.stageMirrorData
+    if (on) {
+      d.set(this.mirrorVPData.subarray(0, 16), 0)
+      d.set(this.mirrorPlane, 16)
+      d[20] = 1
+      d[21] = Math.max(0, this.mirrorMipCount - 1)
+      d[22] = Engine.STAGE_MIRROR_SLAB
+      d[23] = 0
+    } else {
+      d.fill(0)
+    }
+    this.device.queue.writeBuffer(this.probeUniformBuffer, 48, d)
+    this.stageMirrorWritten = on
+  }
+
   private updateMirrorCamera(): void {
     // The placed surface wins over the floor — see the note on mirrorPlane.
     // Recomputed rather than cached because the mirror is the thing a gizmo
     // drags, and a plane that lagged the surface by a frame is a reflection
     // that slides on it.
+    const stagePlane = this.mirrorSurface ? null : this.stageMirrorPlane()
     if (this.mirrorSurface) {
       const m = this.mirrorSurfaceModel
       planeFromPointNormal(m[12], m[13], m[14], m[8], m[9], m[10], this.mirrorPlane)
+    } else if (stagePlane) {
+      // A stage's own mirror material, before the floor: a stage hides the floor.
+      this.mirrorPlane.set(stagePlane)
     } else {
       // The floor's own plane: up, offset to wherever addGround put it.
       this.mirrorPlane.set(Engine.GROUND_PLANE)
@@ -5501,8 +5592,18 @@ fn neutral(color: vec3f) -> vec3f {
       this.device.queue.writeBuffer(this.groundClipMirrorBuffer, 0, this.groundClipData)
     }
     buildMirrorCamera(this.cameraMatrixData, this.mirrorPlane, this.mirrorCameraData)
-    this.device.queue.writeBuffer(this.mirrorCameraBuffer, 0, this.mirrorCameraData)
+    // The camera's own projection times the folded view: where a point of the
+    // plane finds its reflection. Taken before the cut below, which leaves x
+    // and y as they are and measures depth from the mirror.
     Mat4.multiplyArrays(this.cameraMatrixData, 16, this.mirrorCameraData, 0, this.mirrorVPData, 0)
+    if (stagePlane) {
+      const p = this.mirrorPlane
+      const c = this.cameraMatrixData
+      const side = p[0] * c[32] + p[1] * c[33] + p[2] * c[34] + p[3] >= 0 ? 1 : -1
+      clipMirrorCameraAtPlane(this.mirrorCameraData, p, side, Engine.STAGE_MIRROR_SLAB, this.reversedZ)
+    }
+    this.device.queue.writeBuffer(this.mirrorCameraBuffer, 0, this.mirrorCameraData)
+    this.writeStageMirror(stagePlane !== null)
     // projA/projB ARE m[10] and m[14] of the projection (the dofU discipline:
     // read them off the matrix, never re-derive from near/far). The mirror
     // shares the main projection, so the pair linearises its depth too.
@@ -5584,7 +5685,8 @@ fn neutral(color: vec3f) -> vec3f {
     // EITHER consumer's dial. Gated on the ground's alone, a mirror surface with
     // blur up sampled mip levels that had never been rendered into — undefined
     // memory, which read as the model going black the moment the slider moved.
-    const blur = Math.max(this.groundMirrorBlur, this.mirrorSurface?.blur ?? 0)
+    // A stage's mirror material reads the level its roughness picks: always filled.
+    const blur = Math.max(this.groundMirrorBlur, this.mirrorSurface?.blur ?? 0, !this.mirrorSurface && this.stageMirrorPlane() ? 1 : 0)
     if (blur <= 0 || this.mirrorMipCount < 2) return
     if (!this.mirrorDownsamplePipeline) {
       const module = this.device.createShaderModule({ label: "mirror downsample", code: MIRROR_DOWNSAMPLE_WGSL })
@@ -10691,6 +10793,11 @@ fn neutral(color: vec3f) -> vec3f {
         // when there is no stage.
         { binding: 11, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float", viewDimension: "cube" } },
         { binding: 12, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
+        // The planar reflection and its coverage, for a stage's mirror
+        // material (setMaterialMirror). Always bound: a 1x1 stand-in while
+        // there is none, and in every view but the camera's.
+        { binding: 13, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
+        { binding: 14, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
       ],
     })
     // group 1: per-instance (skinMats) — bound once per model
@@ -11058,14 +11165,20 @@ fn neutral(color: vec3f) -> vec3f {
     })
     this.device.queue.writeTexture({ texture: this.cookieTexture }, new Uint8Array([255, 255, 255, 255]), { bytesPerRow: 4 }, [1, 1, 1])
     this.cookieView = this.cookieTexture.createView({ dimension: "2d-array" })
+    // 48 bytes of probe, then the stage mirror's block (ProbeUniforms).
     this.probeUniformBuffer = this.device.createBuffer({
       label: "reflection probe uniforms",
-      size: 48,
+      size: 144,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     })
     this.probeOffBuffer = this.device.createBuffer({
       label: "reflection probe uniforms (off)",
-      size: 48,
+      size: 144,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    })
+    this.probeMirrorBuffer = this.device.createBuffer({
+      label: "reflection probe uniforms (mirror pass)",
+      size: 144,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     })
     this.probeCameraBuffer = this.device.createBuffer({
@@ -13383,6 +13496,7 @@ fn neutral(color: vec3f) -> vec3f {
       // back to the sky.
       this.probeData.fill(0)
       this.device.queue.writeBuffer(this.probeUniformBuffer, 0, this.probeData)
+      this.device.queue.writeBuffer(this.probeMirrorBuffer, 0, this.probeData)
       return
     }
     try {
@@ -13658,6 +13772,7 @@ fn neutral(color: vec3f) -> vec3f {
     // boxMax.w: 1 for a local probe, whose outside reflects the sky.
     this.probeData.set([eye[0], eye[1], eye[2], 1, min[0], min[1], min[2], 1, max[0], max[1], max[2], at ? 1 : 0])
     this.device.queue.writeBuffer(this.probeUniformBuffer, 0, this.probeData)
+    this.device.queue.writeBuffer(this.probeMirrorBuffer, 0, this.probeData)
   }
 
   /**
@@ -13774,6 +13889,7 @@ fn neutral(color: vec3f) -> vec3f {
       !this.materialSampler ||
       !this.shadowComparisonSampler ||
       !this.probeUniformBuffer ||
+      !this.probeMirrorBuffer ||
       !(this.worldEquirectView ?? this.fallbackEquirectView)
     ) {
       return false
@@ -13801,6 +13917,8 @@ fn neutral(color: vec3f) -> vec3f {
         { binding: 10, resource: this.castShadowView },
         { binding: 11, resource: this.probeView },
         { binding: 12, resource: { buffer: this.probeUniformBuffer } },
+        { binding: 13, resource: this.mirrorColorView ?? this.aoOpenView },
+        { binding: 14, resource: this.mirrorMaskView ?? this.aoOpenView },
       ],
     })
     // The probe's own view of the scene: one cube face at a time through its
@@ -13823,6 +13941,8 @@ fn neutral(color: vec3f) -> vec3f {
         { binding: 10, resource: this.castShadowView },
         { binding: 11, resource: this.probeFallbackView },
         { binding: 12, resource: { buffer: this.probeOffBuffer } },
+        { binding: 13, resource: this.aoOpenView },
+        { binding: 14, resource: this.aoOpenView },
       ],
     })
     this.mirrorPerFrameBindGroup = this.device.createBindGroup({
@@ -13841,7 +13961,9 @@ fn neutral(color: vec3f) -> vec3f {
         { binding: 9, resource: this.cookieView },
         { binding: 10, resource: this.castShadowView },
         { binding: 11, resource: this.probeView },
-        { binding: 12, resource: { buffer: this.probeUniformBuffer } },
+        { binding: 12, resource: { buffer: this.probeMirrorBuffer } },
+        { binding: 13, resource: this.aoOpenView },
+        { binding: 14, resource: this.aoOpenView },
       ],
     })
     // The recorded phases bind these groups by value (sceneView), so a rebuild
@@ -17134,11 +17256,13 @@ fn neutral(color: vec3f) -> vec3f {
     for (let i = 0; i < this.cullDraws.length; i++) {
       const { inst, draw } = this.cullDraws[i]
       // bit 0: switched off; bit 1: drawn by its native look, not its graph;
-      // bit 2: out of the camera alone (a POV mount's head)
+      // bit 2: out of the camera alone (a POV mount's head); bit 3: out of
+      // the mirror alone (the stage's own mirror material, which lies in it)
       const v =
         (inst.hiddenMaterials.has(draw.materialName) || inst.morphHiddenMaterials.has(draw.materialName) ? 1 : 0) |
         (this.nativeLooks?.dresses(inst.name, draw.materialName) ? 2 : 0) |
-        (inst.cameraHiddenMaterials.has(draw.materialName) ? 4 : 0)
+        (inst.cameraHiddenMaterials.has(draw.materialName) ? 4 : 0) |
+        (this.stageMirror?.modelName === inst.name && this.stageMirror.materialName === draw.materialName ? 8 : 0)
       if (out[i] !== v) {
         out[i] = v
         changed = true
@@ -20770,6 +20894,7 @@ fn neutral(color: vec3f) -> vec3f {
     this.syncMirrorFromEffects()
     this.ensureMirrorTargets()
     if (this.reflectionActive) this.updateMirrorCamera()
+    else this.writeStageMirror(false)
     if (hasModels) this.dispatchCull(encoder)
     // After the cull, which is what recomputes the spheres it unions.
     this.writeGroundCasterSphere()
