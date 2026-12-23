@@ -2052,6 +2052,9 @@ interface EffectInstance {
   /** This effect IS a mirror — see the `#mirror` directive. Draws no shader;
    *  the engine reads its dials and folds the scene through the plane. */
   hasMirror: boolean
+  /** `#reflection` — its field mounts read the scene mirrored in a level plane
+   *  at this dial's height (the floor with none), or null. */
+  reflection: { height: string | null } | null
   /** `#stepped` — the cast it is aimed at moves on twos. */
   stepped: boolean
   /** `#xray` — its see-through window's four dials, or null. */
@@ -3113,7 +3116,33 @@ export class Engine {
   private reflectionDebugBindGroupLayout: GPUBindGroupLayout | null = null
   private reflectionDebugBindGroup: GPUBindGroup | null = null
   private get reflectionActive(): boolean {
-    return this.reflectionDebug || this.groundMirror > 0 || this.mirrorSurface !== null || this.stageMirrorPlane() !== null
+    return (
+      this.reflectionDebug ||
+      this.groundMirror > 0 ||
+      this.mirrorSurface !== null ||
+      this.stageMirrorPlane() !== null ||
+      this.reflectionReader !== null
+    )
+  }
+  /** The effect whose field mounts read the reflection (`#reflection`): the
+   *  first one showing, found each frame by syncMirrorFromEffects. */
+  private reflectionReader: EffectInstance | null = null
+  /** What the field bind groups last bound as the reflection: whose, and the
+   *  pass's resolve (null: the stand-in). They are rebuilt when either moves. */
+  private fieldReflectionOwner: EffectInstance | null = null
+  private fieldReflectionView: GPUTextureView | null = null
+  /** The reader holds the plane unless a placed mirror or a stage's mirror
+   *  material does: one reflection target, one fold. */
+  private readerHoldsPlane(): boolean {
+    return this.reflectionReader !== null && !this.mirrorSurface && this.stageMirrorPlane() === null
+  }
+  /** Bind the pass to the reader's field mounts while it holds the plane, and
+   *  the stand-in otherwise — after ensureMirrorTargets, which makes the pass. */
+  private syncFieldReflection(): void {
+    const owner = this.readerHoldsPlane() ? this.reflectionReader : null
+    const view = owner ? this.mirrorColorView : null
+    if (owner === this.fieldReflectionOwner && view === this.fieldReflectionView) return
+    this.rebuildFieldBindGroup()
   }
   /** The stage material that is a flat mirror (setMaterialMirror), or null. */
   private stageMirror: { modelName: string; materialName: string } | null = null
@@ -5159,6 +5188,13 @@ fn neutral(color: vec3f) -> vec3f {
   }
 
   private syncMirrorFromEffects(): void {
+    this.reflectionReader = null
+    for (const e of this.effects) {
+      if (e.reflection && !e.filter && e.fieldPipeline && e.weight > 0) {
+        this.reflectionReader = e
+        break
+      }
+    }
     let fx: EffectInstance | null = null
     for (const e of this.effects) {
       if (e.hasMirror && e.weight > 0) {
@@ -5579,6 +5615,11 @@ fn neutral(color: vec3f) -> vec3f {
     } else if (stagePlane) {
       // A stage's own mirror material, before the floor: a stage hides the floor.
       this.mirrorPlane.set(stagePlane)
+    } else if (this.reflectionReader) {
+      // An effect's own surface (`#reflection`): level, at its dial's height.
+      const r = this.reflectionReader
+      this.mirrorPlane.set(Engine.GROUND_PLANE)
+      this.mirrorPlane[3] = -(r.reflection!.height ? this.effectDial(r, r.reflection!.height, 0) : 0)
     } else {
       // The floor's own plane: up, offset to wherever addGround put it.
       this.mirrorPlane.set(Engine.GROUND_PLANE)
@@ -5596,11 +5637,14 @@ fn neutral(color: vec3f) -> vec3f {
     // plane finds its reflection. Taken before the cut below, which leaves x
     // and y as they are and measures depth from the mirror.
     Mat4.multiplyArrays(this.cameraMatrixData, 16, this.mirrorCameraData, 0, this.mirrorVPData, 0)
-    if (stagePlane) {
+    // What stands behind the plane is cut from the pass: under a stage's mirror
+    // material, and under an effect's water, where her legs would fold up into it.
+    const readerPlane = !this.mirrorSurface && !stagePlane && this.reflectionReader !== null
+    if (stagePlane || readerPlane) {
       const p = this.mirrorPlane
       const c = this.cameraMatrixData
       const side = p[0] * c[32] + p[1] * c[33] + p[2] * c[34] + p[3] >= 0 ? 1 : -1
-      clipMirrorCameraAtPlane(this.mirrorCameraData, p, side, Engine.STAGE_MIRROR_SLAB, this.reversedZ)
+      clipMirrorCameraAtPlane(this.mirrorCameraData, p, side, stagePlane ? Engine.STAGE_MIRROR_SLAB : 0, this.reversedZ)
     }
     this.device.queue.writeBuffer(this.mirrorCameraBuffer, 0, this.mirrorCameraData)
     this.writeStageMirror(stagePlane !== null)
@@ -5686,7 +5730,13 @@ fn neutral(color: vec3f) -> vec3f {
     // blur up sampled mip levels that had never been rendered into — undefined
     // memory, which read as the model going black the moment the slider moved.
     // A stage's mirror material reads the level its roughness picks: always filled.
-    const blur = Math.max(this.groundMirrorBlur, this.mirrorSurface?.blur ?? 0, !this.mirrorSurface && this.stageMirrorPlane() ? 1 : 0)
+    // An effect reading the pass picks its own level per pixel: always filled too.
+    const blur = Math.max(
+      this.groundMirrorBlur,
+      this.mirrorSurface?.blur ?? 0,
+      !this.mirrorSurface && this.stageMirrorPlane() ? 1 : 0,
+      this.readerHoldsPlane() ? 1 : 0,
+    )
     if (blur <= 0 || this.mirrorMipCount < 2) return
     if (!this.mirrorDownsamplePipeline) {
       const module = this.device.createShaderModule({ label: "mirror downsample", code: MIRROR_DOWNSAMPLE_WGSL })
@@ -6443,6 +6493,14 @@ fn neutral(color: vec3f) -> vec3f {
     // setWorldEquirect and the retire step in the frame).
     const sky = this.worldEquirectView ?? this.fallbackEquirectView
     this.ensureHistoryTargets()
+    // The reflection pass, for the one effect reading it (`#reflection`) while
+    // it holds the plane. It rides the half-size layer slots, which a plain
+    // effect leaves empty (see scene-tap.ts); every other gets the stand-in.
+    const reflOwner = this.readerHoldsPlane() ? this.reflectionReader : null
+    const reflView = reflOwner ? this.mirrorColorView : null
+    const reflMask = reflOwner ? this.mirrorMaskView : null
+    this.fieldReflectionOwner = reflOwner
+    this.fieldReflectionView = reflView
     const build = (
       owner: EffectInstance,
       grid: GPUTextureView,
@@ -6501,7 +6559,8 @@ fn neutral(color: vec3f) -> vec3f {
       const kept = e.history?.views
       const grids = e.grid ? [e.grid.read[0], e.grid.read[1]] : kept ? [kept[0], kept[1]] : [this.simFallbackView, this.simFallbackView]
       if (!e.filter) {
-        e.fieldBindGroups = grids.map((g) => build(e, g, [none, none, none, none]))
+        const refl = e === reflOwner && reflView && reflMask ? ([reflView, reflMask] as const) : ([none, none] as const)
+        e.fieldBindGroups = grids.map((g) => build(e, g, [none, none, refl[0], refl[1]]))
         continue
       }
       // Eight, in filterBindIndex order: read page × absorbs half × grid parity.
@@ -7097,7 +7156,7 @@ fn neutral(color: vec3f) -> vec3f {
     }
     const fieldEffect =
       hasBackground || hasForeground
-        ? { wgsl: fieldWgsl, paramsDecl, hasBackground, hasForeground, gridSize, alias, trailCount: anchors.filter((a) => a.trail).length, filter, additiveLayer: d.additiveLayer, history: keepsHistory }
+        ? { wgsl: fieldWgsl, paramsDecl, hasBackground, hasForeground, gridSize, alias, trailCount: anchors.filter((a) => a.trail).length, filter, additiveLayer: d.additiveLayer, history: keepsHistory, reflection: d.reflection !== null }
         : null
     // No composite is built here. One used to be — a module and two pipelines
     // per effect, then dropped: the composite is static (no user code reaches
@@ -7310,6 +7369,7 @@ fn neutral(color: vec3f) -> vec3f {
         paramBindings,
         paramTracks: new Map(),
         hasMirror: d.mirror,
+        reflection: d.reflection,
         stepped: d.stepped,
         xray: d.xray,
         hasBackground,
@@ -20903,6 +20963,7 @@ fn neutral(color: vec3f) -> vec3f {
     // Before reflectionActive is read: this is what decides it.
     this.syncMirrorFromEffects()
     this.ensureMirrorTargets()
+    this.syncFieldReflection()
     if (this.reflectionActive) this.updateMirrorCamera()
     else this.writeStageMirror(false)
     if (hasModels) this.dispatchCull(encoder)

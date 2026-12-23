@@ -49,6 +49,7 @@ export function sceneTapApi(
   tex: number,
   samp: number,
   layers: readonly [number, number, number, number],
+  reflection: boolean,
 ): string {
   return /* wgsl */ `
 @group(${group}) @binding(${tex}) var _rzSceneTex: texture_2d<f32>;
@@ -56,6 +57,9 @@ export function sceneTapApi(
 // The field layers as the other effects left them — see rzSceneFrame. Bound to
 // the pair the others drew into for a filter, and to a 1x1 transparent for
 // everything else: an effect cannot sample the pair it is drawing into.
+// The half-size pair's two slots carry the reflection pass and its coverage
+// for an effect that declared \`#reflection\` (never a filter): the layout is
+// at the sampled-texture cap, and a plain effect reads no layers.
 @group(${group}) @binding(${layers[0]}) var _rzLayerBgFull: texture_2d<f32>;
 @group(${group}) @binding(${layers[1]}) var _rzLayerFgFull: texture_2d<f32>;
 @group(${group}) @binding(${layers[2]}) var _rzLayerBgHalf: texture_2d<f32>;
@@ -217,6 +221,36 @@ fn rzDisplay(c: vec3f) -> vec3f {
 }
 
 /**
+ * The scene MIRRORED in this effect's \`#reflection\` plane, where it lands
+ * on screen: rgb in display space (straight, like rzSceneDisplay), a its
+ * coverage — 0 where the mirrored scene drew nothing, and everywhere for an
+ * effect without the directive.
+ *
+ * A point of the plane finds its reflection at its OWN screen uv: the pass is
+ * the scene through the camera folded in the plane, and a point in the plane
+ * folds onto itself. So water shading the pixel at uv reads rzReflection(uv),
+ * and a ripple is an offset added to uv. \`blur\` 0 is a polished mirror, 1
+ * the softest level of the pass's own chain.
+ */
+fn rzReflection(uv: vec2f, blur: f32) -> vec4f {
+  ${
+    reflection
+      ? `let p = _rzTapUv(uv);
+  let lod = clamp(blur, 0.0, 1.0) * f32(textureNumLevels(_rzLayerBgHalf) - 1u);
+  let l0 = floor(lod);
+  let k = lod - l0;
+  // Colour is premultiplied by coverage: the two blur together and divide after.
+  let pm = mix(textureSampleLevel(_rzLayerBgHalf, _rzSceneSamp, p, l0).rgb,
+               textureSampleLevel(_rzLayerBgHalf, _rzSceneSamp, p, l0 + 1.0).rgb, k);
+  let a = clamp(mix(textureSampleLevel(_rzLayerFgHalf, _rzSceneSamp, p, l0).g,
+                    textureSampleLevel(_rzLayerFgHalf, _rzSceneSamp, p, l0 + 1.0).g, k), 0.0, 1.0);
+  if (a < 1e-4) { return vec4f(0.0); }
+  return vec4f(rzDisplay(pm / a), a);`
+      : "return vec4f(0.0);"
+  }
+}
+
+/**
  * The frame as it stands: the scene over its background, and both layers of
  * every other field effect, laid down in the order the composite would lay
  * them. One call, and the answer already carries the ground's fade, its
@@ -289,6 +323,7 @@ fn rzSceneAlpha(uv: vec2f) -> f32 { return 0.0; }
 fn rzSceneDisplay(uv: vec2f) -> vec3f { return vec3f(0.0); }
 fn rzDisplay(c: vec3f) -> vec3f { return c; }
 fn rzSceneFrame(uv: vec2f) -> vec3f { return vec3f(0.0); }
+fn rzReflection(uv: vec2f, blur: f32) -> vec4f { return vec4f(0.0); }
 fn rzBackground() -> vec4f { return vec4f(0.0); }
 /** The kept frame (historyStep) belongs to the field module, for the same reason. */
 fn rzHistory(uv: vec2f) -> vec4f { return vec4f(0.0); }

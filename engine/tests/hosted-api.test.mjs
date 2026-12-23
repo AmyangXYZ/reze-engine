@@ -118,6 +118,7 @@ const EXCEPTIONS = {
   rzDisplay: "same",
   rzSceneAlpha: "reads the scene mask, bound to the field group only",
   rzSceneFrame: "same",
+  rzReflection: "samples the reflection pass (#reflection), bound to the field group only",
   rzBackground: "reads the composite view uniform, bound to the field group only",
   rzLyricText: "samples the lyric atlas, which only the field module binds",
   rzLyricAspect: "same",

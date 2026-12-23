@@ -111,6 +111,10 @@ type CompositeEffectSource = {
    *  frame to the next. It rides the grid's binding (the field layout is at the
    *  sampled-texture cap), so an effect has a grid or a history, not both. */
   history?: boolean
+  /** Declared `#reflection` — rzReflection reads the reflection pass. It rides
+   *  the half-size layer bindings, which only a filter reads (the field layout
+   *  is at the sampled-texture cap), so a filter's rzReflection reads empty. */
+  reflection?: boolean
   /** Whether the scene pass carries the id attachment, so the field module can
    *  bind it. False emits accessors that answer 0 rather than nothing at all. */
   ids?: boolean
@@ -993,7 +997,7 @@ export function buildFieldShader(effect: CompositeEffectSource): string {
     // texel is CAST_FIELD_DIV of them and the accessor scales on the way out.
     // An author writes the width they mean and never learns how it is built.
     castDistanceApi(0, 26, "_rzGridSamp", CAST_FIELD_DIV) +
-    sceneTapApi(0, 27, 28, [29, 30, 31, 32]) +
+    sceneTapApi(0, 27, 28, [29, 30, 31, 32], effect.reflection === true && effect.filter !== true) +
     historyApi(effect.history === true) +
     "\n// ── user effect (setEffect) ──\n" +
     effect.paramsDecl +

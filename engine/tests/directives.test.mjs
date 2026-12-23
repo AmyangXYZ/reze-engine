@@ -121,6 +121,14 @@ test("every directive the engine knows round-trips", () => {
   ])
 })
 
+test("#reflection names the dial that is the plane's height, or nothing for the floor", () => {
+  assert.equal(ok("#particles 10").reflection, null)
+  assert.deepEqual(ok("#reflection").reflection, { height: null })
+  assert.deepEqual(ok("#param float HEIGHT 0 0 20\n#reflection HEIGHT").reflection, { height: "HEIGHT" })
+  assert.match(parseDirectives("#reflection 4").errors[0], /#reflection takes/)
+  assert.equal(parseDirectives("#reflection A B").errors.length, 1)
+})
+
 test("saying nothing is not a mirror", () => {
   // The flag directives all default false, and this is the one whose default
   // costs a whole extra render of the scene if it ever slipped to true.

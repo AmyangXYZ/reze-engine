@@ -163,6 +163,19 @@ export type EffectDirectives = {
    */
   mirror: boolean
   /**
+   * `#reflection [DIAL]`: this effect's field mounts READ the scene's
+   * reflection in a level plane — water, a wet floor, ice — as
+   * rzReflection(uv, blur). The plane's height is the named float dial, or 0
+   * (the floor) with none. The same pass `#mirror` and a stage's mirror
+   * material draw from, and for the same reason a directive: the fold is a
+   * second render of the scene, which no mount can ask for from inside a
+   * shader. Where `#mirror` IS the surface, this one only hands the picture
+   * over and the effect paints its own. One plane at a time: a placed mirror
+   * or a stage's mirror material keeps it, and rzReflection then reads empty.
+   * Null without.
+   */
+  reflection: { height: string | null } | null
+  /**
    * `#stepped`: the cast this effect is aimed at moves ON TWOS — its pose, and
    * its face, held for a few frames and then snapped to where it is now, the way
    * limited animation and stop-motion move. A mount with no shader, on
@@ -219,6 +232,7 @@ const SPEC = {
   bloom: 0,
   dissolve: "rest",
   mirror: 0,
+  reflection: "rest",
   stepped: 0,
   xray: 4,
   font: "rest",
@@ -301,6 +315,7 @@ export function parseDirectives(wgsl: string): DirectiveResult {
     dissolveParts: false,
     ground: null,
     mirror: false,
+    reflection: null,
     stepped: false,
     xray: null,
     font: null,
@@ -572,6 +587,13 @@ export function parseDirectives(wgsl: string): DirectiveResult {
       }
       case "mirror":
         d.mirror = true
+        return
+      case "reflection":
+        if (args.length > 1 || (args.length === 1 && !/^[A-Za-z_]\w*$/.test(args[0]))) {
+          errors.push(`${at}: #reflection takes nothing (the floor), or the float dial that is the plane's height`)
+          return
+        }
+        d.reflection = { height: args[0] ?? null }
         return
       case "stepped":
         d.stepped = true
