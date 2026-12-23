@@ -6197,15 +6197,25 @@ fn neutral(color: vec3f) -> vec3f {
   }
 
   /**
-   * Which props seed the field this frame: every visible one.
+   * Which objects seed the field this frame beside the subjects: every visible
+   * prop and card (addPlane), and whatever HANGS from someone (setModelParent)
+   * — a mascot on her shoulder.
    *
-   * A prop is not a subject — nothing follows it and no effect reads its bones —
-   * but it is part of her silhouette. Uploaded only when the list changes.
+   * None of them is a subject — nothing follows one and no effect reads its
+   * bones — but each is something placed in the scene WITH the cast: a sword in
+   * her hand, a sign she holds, a picture stood beside her. A look that keeps
+   * the cast and repaints the rest (a frame's own backdrop) painted over them.
+   * A stage and the floor stay out: they are what such a look repaints.
+   * Uploaded only when the list changes.
    */
+  private seedsCastField(inst: ModelInstance): boolean {
+    return (inst.isProp || inst.isPlane || inst.parent !== null) && inst.model.drawn
+  }
+
   private writeCastSeedProps(): void {
     let n = 0
     this.forEachInstance((inst) => {
-      if (inst.isProp && inst.model.drawn) n++
+      if (this.seedsCastField(inst)) n++
     })
     let data = this.castSeedPropData
     let changed = data[0] !== n
@@ -6226,7 +6236,7 @@ fn neutral(color: vec3f) -> vec3f {
     data[0] = n
     let i = 1
     this.forEachInstance((inst) => {
-      if (!inst.isProp || !inst.model.drawn) return
+      if (!this.seedsCastField(inst)) return
       if (data[i] !== inst.objectId) changed = true
       data[i++] = inst.objectId
     })

@@ -79,10 +79,10 @@ fn vs(@builtin(vertex_index) i: u32) -> VSOut {
 /**
  * Pass 1 — plant a seed on every pixel the CAST drew.
  *
- * The ground, a stage and a media plane all write ids exactly as she does, so
- * seeding "anything drawn" would grow a border around the floor: a rectangle
- * round the frame rather than a sticker. The subject ids seed, and so do the
- * props': a sword in her hand is part of her silhouette. A prop left out is a
+ * The ground and a stage write ids exactly as she does, so seeding "anything
+ * drawn" would grow a border around the floor: a rectangle round the frame
+ * rather than a sticker. The subject ids seed, and so do the props' and the
+ * cards': a sword in her hand or a sign beside her is placed with the cast. A prop left out is a
  * HOLE in the seeds wherever it covers her, and the field grows into it from
  * her side, so the border ran round the inside of the prop instead of the
  * outside.
@@ -104,8 +104,9 @@ const RZ_ID_SAMPLES: i32 = ${samples};
 
 @group(0) @binding(0) var _rzIdTex: texture_multisampled_2d<u32>;
 @group(0) @binding(1) var<storage, read> _rzCast: array<vec4f>;
-/** The visible props' object ids, count first. Props are not subjects, so the
- *  cast buffer does not carry them. */
+/** The object ids of the visible props and cards and of whatever hangs from
+ *  someone, count first. They are not subjects, so the cast buffer does not
+ *  carry them. */
 @group(0) @binding(2) var<storage, read> _rzSeedProps: array<u32>;
 /** (subject mask, _, _, _) — which cast slots this field is built from. */
 @group(0) @binding(3) var<uniform> _rzSeedU: vec4f;
