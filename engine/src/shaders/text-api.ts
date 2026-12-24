@@ -23,7 +23,18 @@ const PAD = 8
 const MAX_W = 4096
 const MAX_H = 8192
 
-export type EffectTextFont = { css: string; tracking: number } | null
+export type EffectTextFont = { css: string; tracking: number; cells?: boolean } | null
+
+/** The most characters a `cells` row holds: what fits the sheet at full size. */
+export const EFFECT_TEXT_CELLS = Math.floor((MAX_W - PAD * 2) / EFFECT_TEXT_PX)
+
+/** A `cells` row's characters: whole ones (an emoji, a letter with its marks),
+ *  spaces dropped, no more than fit. */
+export function effectTextCells(s: string): string[] {
+  const Seg = (Intl as { Segmenter?: new (l?: string, o?: { granularity: string }) => { segment(s: string): Iterable<{ segment: string }> } }).Segmenter
+  const all = Seg ? Array.from(new Seg(undefined, { granularity: "grapheme" }).segment(s), (g) => g.segment) : Array.from(s)
+  return all.filter((c) => c.trim().length > 0).slice(0, EFFECT_TEXT_CELLS)
+}
 
 /** The CSS font for a size: `#font`'s words with the size put where CSS wants
  *  it — after style, variant and weight, before the family. */
@@ -82,7 +93,9 @@ export function rasterEffectText(strings: readonly string[], font: EffectTextFon
   const ascent = Math.ceil(box.fontBoundingBoxAscent || EFFECT_TEXT_PX * 0.9)
   const descent = Math.ceil(box.fontBoundingBoxDescent || EFFECT_TEXT_PX * 0.25)
   const rowH = ascent + descent + PAD * 2
+  const cells = font?.cells === true
   const rows = list.map((s) => {
+    if (cells) return { s, px: EFFECT_TEXT_PX, w: effectTextCells(s).length * EFFECT_TEXT_PX + PAD * 2 }
     // Tracking adds after every glyph, the last one too; trim it off the box.
     const w = probe.ctx.measureText(s).width - tracking
     const px = w + PAD * 2 > MAX_W ? Math.floor((EFFECT_TEXT_PX * (MAX_W - PAD * 2)) / w) : EFFECT_TEXT_PX
@@ -102,14 +115,19 @@ export function rasterEffectText(strings: readonly string[], font: EffectTextFon
     setUp(ctx, r.px)
     // A smaller row stays centred on the same baseline band.
     const base = top + rowH / 2 + ((ascent - descent) * r.px) / (2 * EFFECT_TEXT_PX)
-    ctx.fillText(r.s, PAD, base)
+    if (cells) {
+      // Each character centred in its own em square; a wide one is squeezed in.
+      if ("letterSpacing" in ctx) (ctx as { letterSpacing: string }).letterSpacing = "0px"
+      ctx.textAlign = "center"
+      effectTextCells(r.s).forEach((c, k) => ctx.fillText(c, PAD + (k + 0.5) * EFFECT_TEXT_PX, base, EFFECT_TEXT_PX))
+    } else ctx.fillText(r.s, PAD, base)
     rects.set(r.s, [0, top / height, r.w / width, (top + rowH) / height])
   })
   return { source: sheet.canvas, width, height, rects }
 }
 
 /**
- * rzText_NAME(uv) and rzTextAspect_NAME() for each text dial. uv runs 0..1
+ * rzText_NAME(uv), rzTextAspect_NAME() and rzTextCount_NAME() for each text dial. uv runs 0..1
  * across the string's own box, y up, like rzLyricText; the answer is glyph
  * coverage. textureSampleLevel, so it is legal after any branch.
  */
@@ -117,7 +135,7 @@ export function effectTextWgsl(names: readonly string[], real: boolean, binding:
   if (names.length === 0) return ""
   if (!real) {
     return names
-      .map((n) => `fn rzText_${n}(uv: vec2f) -> f32 { return 0.0; }\nfn rzTextAspect_${n}() -> f32 { return 1.0; }\n`)
+      .map((n) => `fn rzText_${n}(uv: vec2f) -> f32 { return 0.0; }\nfn rzTextAspect_${n}() -> f32 { return 1.0; }\nfn rzTextCount_${n}() -> f32 { return 0.0; }\n`)
       .join("")
   }
   return (
@@ -136,9 +154,16 @@ fn _rzTextAspect(r: vec4f) -> f32 {
   let dim = vec2f(textureDimensions(_rzEffectText));
   return ((r.z - r.x) * dim.x) / (h * dim.y);
 }
+
+// With "#font ... cells": how many squares the row holds, each ${EFFECT_TEXT_PX} texels
+// wide inside a ${PAD}-texel margin.
+fn _rzTextCount(r: vec4f) -> f32 {
+  let w = (r.z - r.x) * f32(textureDimensions(_rzEffectText).x);
+  return max(round((w - ${PAD * 2}.0) / ${EFFECT_TEXT_PX}.0), 0.0);
+}
 ` +
     names
-      .map((n) => `fn rzText_${n}(uv: vec2f) -> f32 { return _rzTextAt(params.${n}, uv); }\nfn rzTextAspect_${n}() -> f32 { return _rzTextAspect(params.${n}); }\n`)
+      .map((n) => `fn rzText_${n}(uv: vec2f) -> f32 { return _rzTextAt(params.${n}, uv); }\nfn rzTextAspect_${n}() -> f32 { return _rzTextAspect(params.${n}); }\nfn rzTextCount_${n}() -> f32 { return _rzTextCount(params.${n}); }\n`)
       .join("")
   )
 }

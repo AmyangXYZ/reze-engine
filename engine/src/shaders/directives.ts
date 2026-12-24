@@ -196,9 +196,12 @@ export type EffectDirectives = {
   /**
    * `#font <css font, without the size> [tracking <em>]` — the face every
    * `#param text` dial of this effect is set in, e.g. `#font 500 Georgia, serif
-   * tracking 0.12`. Null sets them in the platform's serif.
+   * tracking 0.12`. Null sets them in the platform's serif. A last word
+   * `cells` sets every character in its own square, one em wide, side by side
+   * (spaces dropped), so an effect can pick them out one at a time whatever
+   * the script: rzTextCount_NAME() says how many.
    */
-  font: { css: string; tracking: number } | null
+  font: { css: string; tracking: number; cells?: boolean } | null
   /**
    * How long ONE firing of this effect lasts, in seconds. 0 = undeclared.
    *
@@ -603,14 +606,16 @@ export function parseDirectives(wgsl: string): DirectiveResult {
         return
       case "font": {
         const words = args.join(" ")
-        const m = /^(.*?)(?:\s+tracking\s+(-?[\d.]+))?$/.exec(words)
+        // A last word "cells" sets each character in its own square.
+        const cells = /\s+cells$/.test(words)
+        const m = /^(.*?)(?:\s+tracking\s+(-?[\d.]+))?$/.exec(cells ? words.replace(/\s+cells$/, "") : words)
         const css = (m?.[1] ?? "").trim()
         const tracking = m?.[2] !== undefined ? num(m[2]) : 0
         if (!css || tracking === null) {
-          errors.push(`${at}: #font takes a CSS font without its size, like "500 Georgia, serif", and optionally "tracking 0.1"`)
+          errors.push(`${at}: #font takes a CSS font without its size, like "500 Georgia, serif", and optionally "tracking 0.1" and "cells"`)
           return
         }
-        d.font = { css, tracking }
+        d.font = cells ? { css, tracking, cells } : { css, tracking }
         return
       }
       case "duration": {
