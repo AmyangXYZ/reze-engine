@@ -643,6 +643,76 @@ function findHighlights(model: Model, rest: [EyeRest, EyeRest]): number[] {
   return out
 }
 
+export interface EyeHighlightOptions {
+  /** How bright the spots are: 1 is white, more blooms. Default 2, up to 8. */
+  strength?: number
+  /** Their size, as a multiple of the painted one. Default 1, 0.25 to 3. */
+  size?: number
+  /** Their colour, linear RGB. Default white. */
+  color?: [number, number, number]
+  /** A soft glow round each spot, 0 (none, the default) to 2. */
+  glow?: number
+  /** How far they tremble as the scene plays, 0 (still) to 2. Default 1. */
+  shake?: number
+  /** How fast, as a multiple of the usual: 0.25 to 3. Default 1. */
+  shakeSpeed?: number
+  /** The pair of spots turned about the iris's centre, in degrees,
+   *  anticlockwise as you face her. Default 0. */
+  rotation?: number
+}
+
+export interface EyeGlowOptions {
+  /** How much light the irises give off: 0 none, 1 the default, up to 8. */
+  strength?: number
+  /** A tint on the light, linear RGB. White (the default): the iris's own colour. */
+  color?: [number, number, number]
+  /** How far the light reaches over her face and hair, as a multiple of the
+   *  usual: 0.25 to 3. Default 1. */
+  range?: number
+}
+
+/** An iris at rest, for whatever is drawn on it (Engine.setModelEyeHighlight). */
+export interface IrisRest {
+  /** Its centre in BIND space, where the fragment's restPos puts it. */
+  centre: [number, number, number]
+  /** Its half extents, across and up. */
+  radius: [number, number]
+}
+
+/**
+ * Both irises at rest (left, right), and the draw ids of the materials they
+ * are made of (1-based over the materials that draw, as the engine numbers
+ * MaterialUniforms.materialId), at most four, with the iris vertices each holds. Null for a model whose eye
+ * bones carry nothing: there is no iris to find, and a guess would put a mark
+ * on her face.
+ */
+export function findIrisRest(model: Model): { irises: [IrisRest, IrisRest]; materials: number[]; vertsByMaterial: number[][] } | null {
+  const bones = model.getSkeleton().bones
+  const index = (name: string) => bones.findIndex((b) => b.name === name)
+  const rest = findIrises(model, index("左目"), index("右目"), index("両目"))
+  if (!rest[0].verts.length || !rest[1].verts.length) return null
+  const iris = new Set([...rest[0].verts, ...rest[1].verts])
+  const { indices } = model.getGeometry()
+  const materials: number[] = []
+  const vertsByMaterial: number[][] = []
+  let start = 0
+  let id = 0
+  for (const m of model.getMaterials?.() ?? []) {
+    const count = m.vertexCount
+    if (count === 0) continue
+    id++
+    const mine = new Set<number>()
+    for (let k = start; k < start + count; k++) if (iris.has(indices[k])) mine.add(indices[k])
+    start += count
+    if (mine.size && materials.length < 4) {
+      materials.push(id)
+      vertsByMaterial.push([...mine])
+    }
+  }
+  const one = (e: EyeRest): IrisRest => ({ centre: [...e.centre], radius: [...e.radius] })
+  return { irises: [one(rest[0]), one(rest[1])], materials, vertsByMaterial }
+}
+
 export function clampStrength(s: number | undefined): number {
   return Math.max(0, Math.min(2, s ?? 1))
 }

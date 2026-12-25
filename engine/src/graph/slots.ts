@@ -333,20 +333,53 @@ function epilogue(renderClass: RenderClass, alphaMode: AlphaMode, hasOpacity: bo
 ${ID_WRITE}  return out;
 `
   }
+  // The light glowing eyes throw on the rest of her: every material of hers
+  // takes it, the hair over her brow included. Added as light, and weighted by
+  // the fragment's own coverage (the target is premultiplied).
+  const SPILL = `  if (objectLight.eye[4].y > 0.0) {
+    out.color = vec4f(out.color.rgb + objectLight.eye[6].rgb * (rzEyeSpill(input.restPos) * objectLight.eye[4].y * 0.9 * out.color.a), out.color.a);
+  }\n`
   if (renderClass === "hair") {
     return `${ALBEDO}${RIM}  var outAlpha = ${alphaBase};
   if (IS_OVER_EYES) { outAlpha = ${alphaBase} * objectLight.hairOverEyes; }
 
   var out: FSOut;
   out.color = vec4f(final_color${LIT}${RIM_ADD}${BURN}, outAlpha);
-${CHAR}${CAST}${FOG}  out.color = rz_finite(out.color);
+${CHAR}${CAST}${FOG}${SPILL}  out.color = rz_finite(out.color);
   out.mask = vec4f(objectLight.bloom, 1.0, rz_aux_mark(), out.color.a);
 ${ID_WRITE}  return out;
 `
   }
+  // The eye glow and highlight, over whatever the look made of the iris: light of its
+  // own, so it is laid on after the scene's shadow and fog have had their say.
+  const EYE = `  if (objectLight.eye[2].x > 0.0 || objectLight.eye[4].y > 0.0) {
+    let hl = rzEyeHighlight(input.restPos);
+    // The glow first: always the iris as its look painted it, given light.
+    // Brighter, and deeper in colour as it brightens: a pale iris pushed past
+    // white would only bleach, and its pattern with it. Each pixel keeps its
+    // own brightness as the base, so a dark line stays a dark line; and only
+    // where the iris has a colour to deepen, or a grey shadow across it would
+    // be pushed to whatever faint hue it leans to.
+    var lit = out.color.rgb;
+    let g = objectLight.eye[4].y * hl.z;
+    let peak = max(max(lit.r, lit.g), max(lit.b, 0.0001));
+    let chroma = 1.0 - min(min(lit.r, lit.g), lit.b) / peak;
+    var added = max(pow(lit / peak, vec3f(1.0 + g * 1.3 * chroma)) * peak * (1.0 + g * 2.5) - lit, vec3f(0.0));
+    // The tint colours the light that was added, never the iris under it:
+    // white leaves it the iris's own, a colour turns it to that colour by as
+    // much as the colour is one.
+    let tint = objectLight.eye[5].rgb;
+    let tp = max(max(tint.r, tint.g), max(tint.b, 0.0001));
+    let tc = 1.0 - min(min(tint.r, tint.g), tint.b) / tp;
+    added = mix(added, tint * max(max(added.r, added.g), added.b) / tp, tc) * tp;
+    lit += added;
+    let hc = objectLight.eye[3].rgb * objectLight.eye[2].x;
+    let on = step(0.0001, objectLight.eye[2].x);
+    out.color = vec4f(mix(lit, hc, hl.x * on) + hc * (hl.y * (1.0 - hl.x) * objectLight.eye[3].w * on), out.color.a);
+  }\n`
   return `${ALBEDO}${RIM}  var out: FSOut;
   out.color = vec4f(final_color${LIT}${RIM_ADD}${BURN}, ${alphaBase});
-${CHAR}${CAST}${FOG}  out.color = rz_finite(out.color);
+${CHAR}${CAST}${FOG}${SPILL}${EYE}  out.color = rz_finite(out.color);
   out.mask = vec4f(objectLight.bloom, 1.0, rz_aux_mark(), out.color.a);
 ${ID_WRITE}  return out;
 `

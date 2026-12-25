@@ -239,7 +239,7 @@ export {
 export { EFFECT_MATH_API, PARTICLE_STRUCT_WGSL } from "./shaders/passes/hosted-api"
 export type { EyeTrackingOptions, HeadTrackingOptions, AutoBlinkOptions } from "./model"
 export type { CameraMountOptions, CameraMountMode } from "./camera-mount"
-export type { JellyEyeOptions } from "./jelly-eyes"
+export type { JellyEyeOptions, EyeHighlightOptions, EyeGlowOptions } from "./jelly-eyes"
 
 /**
  * The game's own materials (src/unity): a stage package drawn by its translated

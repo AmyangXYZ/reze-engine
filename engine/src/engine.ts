@@ -48,7 +48,7 @@ import {
 } from "./effect-schedule"
 import { parentKeySpan, type ModelParentKey } from "./parent-keys"
 import { EYE_STENCIL_BITS, EYE_STENCIL_REFERENCE, NO_EYE_BIT, onEyeBit } from "./eye-stencil"
-import { JellyEyes, clampStrength, clearJellyEyes, type JellyEyeOptions } from "./jelly-eyes"
+import { JellyEyes, clampStrength, clearJellyEyes, findIrisRest, type EyeGlowOptions, type EyeHighlightOptions, type JellyEyeOptions } from "./jelly-eyes"
 import { NativeHost } from "./unity/host"
 import { NativeLooks, type NativeLook } from "./unity/looks"
 import { NativeStage, type NativeStageLights, type NativeStagePackage, type NativeStageReader } from "./unity/stage"
@@ -1228,6 +1228,11 @@ interface ModelInstance {
   /** Its jelly eyes' springs, or null while its eyes are still — see
    *  setModelJellyEyes. */
   jellyEyes: JellyEyes | null
+  /** Its eye highlight as set, or null while it has none — see
+   *  setModelEyeHighlight. */
+  eyeHighlight: Required<EyeHighlightOptions> | null
+  /** Its glowing eyes as set — see setModelEyeGlow. */
+  eyeGlow: Required<EyeGlowOptions> | null
   /** Her eyes show through her hair (the eye's stencil stamp and the hair's
    *  faint over-eyes pass). Off, her hair covers them as any surface would —
    *  see setModelSeeThroughHair. */
@@ -1308,6 +1313,8 @@ interface ModelInstance {
   /** Each PMX material's 1-based draw index (the shaders' materialId), by
    *  name — what setXrayMaterials marks. */
   materialIdByName: Map<string, number>
+  /** Each drawn material's colour picture, as textureAlphaCache keys it. */
+  diffuseKeyByMaterialId: Map<number, string>
   /** The see-through window last written into objectLight, as text, so an
    *  unmoved window is not re-uploaded every frame. */
   xrayKey: string
@@ -1434,13 +1441,15 @@ function alphaReadbackContext(w: number, h: number): CanvasRenderingContext2D | 
   return el.getContext("2d", { willReadFrequently: true })
 }
 
-/** Downsampled alpha plane of a decoded texture (≤128², nearest-sampled). */
+/** Downsampled alpha plane of a decoded texture (≤128², nearest-sampled), and
+ *  its colour beside it (sRGB bytes, three a texel) for what needs to know a
+ *  material's colour without the GPU: the light glowing eyes throw. */
 function buildAlphaSampler(
   source: ImageBitmap | null,
   rgba: Uint8Array | null,
   width: number,
   height: number,
-): { a: Uint8ClampedArray; w: number; h: number } | null {
+): { a: Uint8ClampedArray; rgb: Uint8ClampedArray; w: number; h: number } | null {
   try {
     const w = Math.max(1, Math.min(128, width))
     const h = Math.max(1, Math.min(128, height))
@@ -1452,6 +1461,7 @@ function buildAlphaSampler(
     // to be unavailable and no alpha to lose.
     if (rgba) {
       const a = new Uint8ClampedArray(w * h)
+      const rgb = new Uint8ClampedArray(w * h * 3)
       for (let y = 0; y < h; y++) {
         const y0 = Math.floor((y * height) / h)
         const y1 = Math.max(y0 + 1, Math.floor(((y + 1) * height) / h))
@@ -1460,16 +1470,22 @@ function buildAlphaSampler(
           const x1 = Math.max(x0 + 1, Math.floor(((x + 1) * width) / w))
           let sum = 0
           let n = 0
+          const c = [0, 0, 0]
           for (let sy = y0; sy < y1; sy++) {
             for (let sx = x0; sx < x1; sx++) {
-              sum += rgba[(sy * width + sx) * 4 + 3]
+              const at = (sy * width + sx) * 4
+              sum += rgba[at + 3]
+              c[0] += rgba[at]
+              c[1] += rgba[at + 1]
+              c[2] += rgba[at + 2]
               n++
             }
           }
           a[y * w + x] = n > 0 ? sum / n : 255
+          if (n > 0) for (let k = 0; k < 3; k++) rgb[(y * w + x) * 3 + k] = c[k] / n
         }
       }
-      return { a, w, h }
+      return { a, rgb, w, h }
     }
     if (!source) return null
     const cx = alphaReadbackContext(w, h)
@@ -1477,8 +1493,14 @@ function buildAlphaSampler(
     cx.drawImage(source, 0, 0, w, h)
     const img = cx.getImageData(0, 0, w, h).data
     const a = new Uint8ClampedArray(w * h)
-    for (let i = 0; i < w * h; i++) a[i] = img[i * 4 + 3]
-    return { a, w, h }
+    const rgb = new Uint8ClampedArray(w * h * 3)
+    for (let i = 0; i < w * h; i++) {
+      a[i] = img[i * 4 + 3]
+      // The canvas hands colour back premultiplied; undone where there is any.
+      const al = img[i * 4 + 3] / 255
+      for (let k = 0; k < 3; k++) rgb[i * 3 + k] = al > 0.02 ? img[i * 4 + k] / al : 0
+    }
+    return { a, rgb, w, h }
   } catch {
     return null
   }
@@ -3610,7 +3632,7 @@ export class Engine {
   // can be classified as SHEER at load by sampling alpha at their own UVs (the
   // GPU texture can't be read back cheaply, and PMX diffuse alpha is usually 1.0
   // even for see-through cloth: the translucency lives in the texture).
-  private textureAlphaCache = new Map<string, { a: Uint8ClampedArray; w: number; h: number } | null>()
+  private textureAlphaCache = new Map<string, { a: Uint8ClampedArray; rgb: Uint8ClampedArray; w: number; h: number } | null>()
   /** One per format: a render pipeline is bound to its target's format, and
    *  material textures are sRGB while a group's data maps are not. */
   private mipBlitPipelines = new Map<GPUTextureFormat, GPURenderPipeline>()
@@ -4504,7 +4526,7 @@ export class Engine {
     // own, the default layer.
     const identity = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1])
     const skin = buffer("preview skin", identity, GPUBufferUsage.STORAGE)
-    const objectLight = new Float32Array(692)
+    const objectLight = new Float32Array(720)
     objectLight[96] = 1
     objectLight[97] = HAIR_OVER_EYES_DEFAULT
     objectLight[98] = 1
@@ -16931,6 +16953,130 @@ fn neutral(color: vec3f) -> vec3f {
     return true
   }
 
+  /**
+   * An eye highlight: two catchlights on each iris, a leaning oval up and
+   * to the viewer's left and a small round one opposite, as an anime eye is
+   * painted. It is laid over whatever look her eyes wear, and rides the iris
+   * as the eyes turn; constant, lit by nothing, in its own colour and with a
+   * soft glow round each spot if asked. They tremble a little while the
+   * scene plays (shake). Null takes it away.
+   *
+   * False for a model whose eye bones carry no iris: there is nowhere to put it.
+   */
+  setModelEyeHighlight(modelName: string, options: EyeHighlightOptions | null): boolean {
+    const inst = this.modelInstances.get(modelName)
+    if (!inst || !this.device) return false
+    const finite = (v: number | undefined, d: number) => (v !== undefined && Number.isFinite(v) ? v : d)
+    inst.eyeHighlight = options && {
+      strength: Math.max(0, Math.min(8, finite(options.strength, 2))),
+      size: Math.max(0.25, Math.min(3, finite(options.size, 1))),
+      color: [0, 1, 2].map((i) => Math.max(0, finite(options.color?.[i], 1))) as [number, number, number],
+      glow: Math.max(0, Math.min(2, finite(options.glow, 0))),
+      shake: Math.max(0, Math.min(2, finite(options.shake, 1))),
+      shakeSpeed: Math.max(0.25, Math.min(3, finite(options.shakeSpeed, 1))),
+      rotation: Math.max(-180, Math.min(180, finite(options.rotation, 0))),
+    }
+    return this.writeEyeBlock(inst)
+  }
+
+  getModelEyeHighlight(modelName: string): Required<EyeHighlightOptions> | null {
+    const set = this.modelInstances.get(modelName)?.eyeHighlight
+    return set ? { ...set, color: [...set.color] } : null
+  }
+
+  /**
+   * Glowing eyes: her irises give off light over whatever look they wear:
+   * more of their own colour, the added light tinted by `color` (white leaves
+   * it their own). The iris's texture always shows through. It is light above white, so the
+   * bloom carries it past the eye; with the bloom off the irises are only
+   * bright. Null takes it away.
+   *
+   * False for a model whose eye bones carry no iris.
+   */
+  setModelEyeGlow(modelName: string, options: EyeGlowOptions | null): boolean {
+    const inst = this.modelInstances.get(modelName)
+    if (!inst || !this.device) return false
+    const finite = (v: number | undefined, d: number) => (v !== undefined && Number.isFinite(v) ? v : d)
+    inst.eyeGlow = options && {
+      strength: Math.max(0, Math.min(8, finite(options.strength, 1))),
+      color: [0, 1, 2].map((i) => Math.max(0, finite(options.color?.[i], 1))) as [number, number, number],
+      range: Math.max(0.25, Math.min(3, finite(options.range, 1))),
+    }
+    return this.writeEyeBlock(inst)
+  }
+
+  getModelEyeGlow(modelName: string): Required<EyeGlowOptions> | null {
+    const set = this.modelInstances.get(modelName)?.eyeGlow
+    return set ? { strength: set.strength, color: [...set.color], range: set.range } : null
+  }
+
+  /** The eye rows of a model's light block (the last six) from its highlight
+   *  and glow as set. False when either is asked for and it has no iris. */
+  private writeEyeBlock(inst: ModelInstance): boolean {
+    const o = inst.objectLight
+    const hl = inst.eyeHighlight
+    const glow = inst.eyeGlow
+    o.fill(0, 692, 720)
+    let ok = true
+    if (hl || glow) {
+      const found = findIrisRest(inst.model)
+      if (found) {
+        found.irises.forEach((iris, e) => {
+          o.set([iris.centre[0], iris.centre[1], iris.centre[2], (iris.radius[0] + iris.radius[1]) / 2], 692 + e * 4)
+        })
+        // The iris materials' draw ids, two to a float (exact to 4095).
+        const [a = 0, b = 0, c = 0, d = 0] = found.materials
+        o.set([hl?.strength ?? 0, hl?.size ?? 1, a + b * 4096, c + d * 4096], 700)
+        if (hl) o.set([hl.color[0], hl.color[1], hl.color[2], hl.glow], 704)
+        o.set([hl?.shake ?? 0, glow?.strength ?? 0, ((hl?.rotation ?? 0) * Math.PI) / 180, hl?.shakeSpeed ?? 1], 708)
+        if (glow) {
+          o.set(glow.color, 712)
+          // The light they throw: the iris's own colour, turned to the tint by
+          // as much as the tint is a colour, as the iris's own glow is.
+          const iris = this.irisColour(inst, found.materials, found.vertsByMaterial)
+          const tp = Math.max(glow.color[0], glow.color[1], glow.color[2], 1e-4)
+          const tc = 1 - Math.min(glow.color[0], glow.color[1], glow.color[2]) / tp
+          o.set([...[0, 1, 2].map((k) => (iris[k] * (1 - tc) + (glow.color[k] / tp) * tc) * tp), glow.range], 716)
+        }
+      } else ok = false
+    }
+    this.device.queue.writeBuffer(inst.lightBuffer, 692 * 4, o, 692, 28)
+    return ok
+  }
+
+  /**
+   * An iris's colour, linear and at full brightness: its picture read where
+   * its vertices' UVs land, each texel counted by how much of a colour it is,
+   * so the pupil and a painted highlight do not grey the answer. White when
+   * the picture is not to hand or has no colour in it.
+   */
+  private irisColour(inst: ModelInstance, materials: number[], vertsByMaterial: number[][]): [number, number, number] {
+    const { uvs } = inst.model.getGeometry()
+    const sum = [0, 0, 0]
+    let total = 0
+    const lin = (b: number) => {
+      const c = b / 255
+      return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)
+    }
+    materials.forEach((id, m) => {
+      const key = inst.diffuseKeyByMaterialId.get(id)
+      const plane = key ? this.textureAlphaCache.get(key) : null
+      if (!plane) return
+      for (const v of vertsByMaterial[m] ?? []) {
+        const u = uvs[v * 2] - Math.floor(uvs[v * 2])
+        const t = uvs[v * 2 + 1] - Math.floor(uvs[v * 2 + 1])
+        const at = (Math.min(plane.h - 1, Math.floor(t * plane.h)) * plane.w + Math.min(plane.w - 1, Math.floor(u * plane.w))) * 3
+        const c = [lin(plane.rgb[at]), lin(plane.rgb[at + 1]), lin(plane.rgb[at + 2])]
+        const hi = Math.max(c[0], c[1], c[2])
+        const w = (hi - Math.min(c[0], c[1], c[2])) * hi
+        for (let k = 0; k < 3; k++) sum[k] += c[k] * w
+        total += w
+      }
+    })
+    const peak = Math.max(sum[0], sum[1], sum[2])
+    return total > 1e-4 && peak > 0 ? [sum[0] / peak, sum[1] / peak, sum[2] / peak] : [1, 1, 1]
+  }
+
   getModelJellyEyes(modelName: string): Required<JellyEyeOptions> | null {
     const jelly = this.modelInstances.get(modelName)?.jellyEyes
     return jelly ? { strength: jelly.strength, idle: jelly.idle, motion: jelly.motion } : null
@@ -18359,8 +18505,9 @@ fn neutral(color: vec3f) -> vec3f {
     // 100 for the lights, the jelly eyes and the bloom flag; 16 for the
     // see-through window and 64 for the materials it cuts (XRAY_WGSL); 512
     // for each material's own rendering layers (DRAW_LAYERS_WGSL), 0 = the
-    // model's.
-    const objectLight = new Float32Array(692)
+    // model's. Then 28 for its eyes (setModelEyeHighlight, setModelEyeGlow,
+    // rzEyeHighlight).
+    const objectLight = new Float32Array(720)
     objectLight[96] = 1
     objectLight[97] = HAIR_OVER_EYES_DEFAULT
     // The rim light reaches characters only (RimLightOptions).
@@ -18445,6 +18592,8 @@ fn neutral(color: vec3f) -> vec3f {
       simulateWhileHidden: false,
       castShadow: true,
       jellyEyes: null,
+      eyeHighlight: null,
+      eyeGlow: null,
       seeThroughHair: true,
       eyeBit: NO_EYE_BIT,
       basePath,
@@ -18478,6 +18627,7 @@ fn neutral(color: vec3f) -> vec3f {
       hiddenMaterials: new Set(),
       morphHiddenMaterials: new Set(),
       materialIdByName: new Map(),
+      diffuseKeyByMaterialId: new Map(),
       xrayKey: "",
       probeHiddenMaterials: new Set(),
       cameraHiddenMaterials: new Set(),
@@ -19073,6 +19223,7 @@ fn neutral(color: vec3f) -> vec3f {
 
       const materialAlpha = mat.diffuse[3]
       const diffusePath = texLogicalPath(mat.diffuseTextureIndex)
+      if (diffusePath) inst.diffuseKeyByMaterialId.set(materialId, this.textureScope(inst.assetReader, diffusePath))
       const alphaSampler = diffusePath ? this.textureAlphaCache.get(this.textureScope(inst.assetReader, diffusePath)) : null
       const stats = materialAlphaStats(meshVertices, meshIndices, currentIndexOffset, indexCount, alphaSampler)
       // babylon-mmd parity (its default DepthWriteAlphaBlendingWithEvaluation

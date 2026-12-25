@@ -96,7 +96,7 @@ fn rzJellyVertex(p: vec3f, joints: vec4<u32>, nw: vec4f) -> vec3f {
 /** A model's ObjectLight as WGSL declares it (see the layout below). One copy
  *  for every pass that binds it, so their layouts cannot drift. */
 export const OBJECT_LIGHT_STRUCT_WGSL =
-  "struct ObjectLight { layers: vec4u, ambient: vec4f, sh: array<vec4f, 9>, fill: vec4f, jelly: array<vec4f, 12>, bloom: f32, hairOverEyes: f32, rim: f32, _pad: f32, xray: array<vec4f, 4>, xrayMask: array<vec4u, 16>, matLayers: array<vec4u, 128> }"
+  "struct ObjectLight { layers: vec4u, ambient: vec4f, sh: array<vec4f, 9>, fill: vec4f, jelly: array<vec4f, 12>, bloom: f32, hairOverEyes: f32, rim: f32, _pad: f32, xray: array<vec4f, 4>, xrayMask: array<vec4u, 16>, matLayers: array<vec4u, 128>, eye: array<vec4f, 7> }"
 
 /**
  * The see-through window (#xray): a rectangle on the frame, in pixels —
@@ -541,11 +541,101 @@ fn _rzCastShadow(wp: vec3f) -> f32 {
 //             outlines write.
 //   hairOverEyes  how opaque its hair is where it covers its eyes, in the
 //             see-through-hair pass (Engine.setModelHairOverEyes), 0.25 unset.
+//   eye       its eye highlight and glow (Engine.setModelEyeHighlight,
+//             setModelEyeGlow), the last seven
+//             rows of the block:
+//               [0] left iris centre at rest (bind space), its radius
+//               [1] the right's
+//               [2] strength (0 is off), size, the iris materials' ids
+//                   (a + b·4096, twice)
+//               [3] its colour (linear), glow
+//               [4] shake (its speed in w), the glow's strength (0 is off),
+//                   the highlight's turn in radians (z)
+//               [5] the glow's tint (linear)
+//               [6] the light the glow throws on what is round the eyes,
+//                   how far it reaches (w)
 ${OBJECT_LIGHT_STRUCT_WGSL}
 @group(1) @binding(1) var<uniform> objectLight: ObjectLight;
 ${XRAY_WGSL}
 
 ${JELLY_VERTEX_WGSL}
+/**
+ * The light glowing eyes throw (Engine.setModelEyeGlow) on this fragment of
+ * her: 1 at an iris, falling away over a few iris widths. Measured in BIND
+ * space, where her face and the hair about it keep their places round the
+ * eyes whatever her pose, so it lights her lids, cheeks and fringe as a lamp
+ * in each eye would, and the back of her head is far out of its reach.
+ */
+fn rzEyeSpill(p: vec3f) -> f32 {
+  let e = objectLight.eye;
+  var s = 0.0;
+  for (var i = 0u; i < 2u; i++) {
+    let r = e[i].w;
+    if (r <= 0.0) { continue; }
+    let d = (p - e[i].xyz) / r;
+    // Wide across the face, shallow in depth: a fringe in front takes it, the
+    // skull behind does not.
+    let reach = max(e[6].w, 0.01);
+    let d2 = (dot(d.xy, d.xy) + d.z * d.z * 0.35) / (reach * reach);
+    s = max(s, exp(-d2 / 4.0) * 0.55 + exp(-d2 / 1.0) * 0.45);
+  }
+  return s;
+}
+
+/**
+ * The eye highlight (Engine.setModelEyeHighlight): x is how much of this
+ * fragment is a catchlight, y the glow round it, each 0..1; z is 1 on an iris
+ * (what Engine.setModelEyeGlow lights). Two spots a fixed
+ * place on each iris, as an anime eye is painted: a leaning oval up and to the
+ * viewer's left, a small round one opposite. Placed in BIND space about the
+ * iris's rest centre, so they ride the iris wherever the eye turns and under
+ * any eye look; only the iris's own materials take them, so a lash crossing
+ * the iris stays a lash.
+ *
+ * They tremble on the scene clock (the shake): a few hundredths of the iris
+ * to and fro, the oval's edge breathing as it goes. Still while the transport
+ * is, and the same in an export as on screen.
+ */
+fn rzEyeHighlight(p: vec3f) -> vec3f {
+  // A pixel's width in bind units, taken before anything branches on where
+  // the fragment is: a derivative must be asked for in uniform control flow.
+  let px = fwidth(p.x) + fwidth(p.y);
+  let e = objectLight.eye;
+  let mid = u32(material.materialId);
+  let a = u32(e[2].z);
+  let b = u32(e[2].w);
+  if (mid == 0u || !(mid == (a & 4095u) || mid == (a >> 12u) || mid == (b & 4095u) || mid == (b >> 12u))) { return vec3f(0.0); }
+  let t = camera.time * e[4].w;
+  let shake = e[4].x;
+  // Two sines a side, off beat with each other: a tremble, not a swing.
+  let jit = shake * 0.022 * vec2f(sin(t * 9.1) + 0.6 * sin(t * 15.7 + 1.3), sin(t * 10.3 + 2.1) + 0.6 * sin(t * 17.9));
+  let rc = cos(e[4].z);
+  let rs = sin(e[4].z);
+  var mark = vec2f(0.0);
+  for (var i = 0u; i < 2u; i++) {
+    let r = e[i].w;
+    if (r <= 0.0) { continue; }
+    // In iris radii; +X is her left, which a viewer facing her sees on the right.
+    let q0 = (p.xy - e[i].xy) / r;
+    // The pair turned about the iris's centre, by the same angle in both eyes.
+    let q = vec2f(q0.x * rc + q0.y * rs, q0.y * rc - q0.x * rs);
+    let w = px / r;
+    let big = 0.17 * e[2].y;
+    let small = 0.075 * e[2].y;
+    // The oval, leaning with the iris's rim, its edge breathing in three lobes.
+    let o = q - vec2f(-0.32, 0.22) - jit;
+    let lean = vec2f(o.x * 0.8 + o.y * 0.6, o.y * 0.8 - o.x * 0.6) / vec2f(0.82, 1.3);
+    let dBig = length(lean) / (1.0 + shake * 0.05 * sin(3.0 * atan2(lean.y, lean.x) + t * 6.0));
+    let dSmall = length(q - vec2f(0.3, -0.34) + jit * 1.4);
+    let spots = max(1.0 - smoothstep(big - w, big + w, dBig), 1.0 - smoothstep(small - w, small + w, dSmall));
+    // The glow: a soft falloff to about half as far again as each spot.
+    let halo = max(exp(-dBig * dBig / (big * big * 1.5)), exp(-dSmall * dSmall / (small * small * 1.5)));
+    // This eye's own depth only: the other eye's iris is a face away.
+    mark = max(mark, vec2f(spots, halo) * step(abs(p.z - e[i].z), r * 2.0));
+  }
+  // z: this is an iris, for the glow.
+  return vec3f(mark, 1.0);
+}
 /** The light arriving at a surface of this object facing n: its own ambient
  *  where loaded data gave it one (a stage's probes, a character's), else the
  *  world's. The same polynomial rzWorldAmbient evaluates. */
