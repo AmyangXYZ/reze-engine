@@ -11982,6 +11982,14 @@ fn neutral(color: vec3f) -> vec3f {
       if (this.reflectionActive) this.createMirrorTargets(width, height)
       this.buildGroundBindGroup()
       this.buildMirrorSurfaceBindGroup()
+      // The camera's materials bind the resolve too (a stage's mirror
+      // material), as ensureMirrorTargets says: without this the per-frame
+      // groups went on naming the pass just freed, and every frame after a
+      // resize was refused ("Destroyed texture mirror HDR resolve used in a
+      // submit") — unless ambient occlusion was on, whose own targets
+      // happened to rebuild them at the new size.
+      this.rebuildPerFrameBindGroups()
+      this.bundlesDirty = true
 
       this.depthTexture?.destroy()
       this.depthTexture = this.device.createTexture({
