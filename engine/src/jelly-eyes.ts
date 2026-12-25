@@ -41,6 +41,8 @@ export interface JellyEyeOptions {
 // the effective weights, so only the leaves need naming.
 const BOTH = ["まばたき", "笑い", "はぅ", "blink", "Blink", "eye_close", "Fcl_EYE_Close"]
 const LEFT = ["ウィンク", "ウィンク２", "ｳｨﾝｸ", "ｳｨﾝｸ２", "wink", "Wink", "blink_L", "Fcl_EYE_Close_L"]
+/** The plain blink, the measure of a shut eye. */
+const PLAIN = ["まばたき", "blink", "Blink", "eye_close", "Fcl_EYE_Close"]
 /** More names that shut both eyes, for findLidClosures' fallback only (the
  *  jelly's own blink keeps to BOTH). */
 const SHUT = ["なごみ", "目閉じ", "眨眼", "闭眼", "閉眼"]
@@ -740,10 +742,21 @@ export function findLidClosures(model: Model): { morph: number; close: [number, 
   const { positions } = model.getGeometry()
   const morphs = model.getMorphing().morphs
   const travel: [number, number][] = morphs.map(() => [0, 0])
+  // Where the lids are looked for: each iris's own box. An eye whose "iris"
+  // came out under half the other's size was not its iris (a highlight piece
+  // the eye bone also carries: 流萤's left), and a box that small holds no lid
+  // skin, so that eye is measured over the other's box mirrored across her.
+  const boxes = [0, 1].map((e) => {
+    const mine = found.irises[e]
+    const other = found.irises[1 - e]
+    const size = (x: IrisRest) => x.radius[0] + x.radius[1]
+    if (size(mine) >= size(other) * 0.5) return mine
+    return { centre: [-other.centre[0], other.centre[1], other.centre[2]], radius: other.radius }
+  })
   morphs.forEach((m, i) => {
     if (m.type !== 1) return
     for (let e = 0; e < 2; e++) {
-      const { centre: c, radius: r } = found.irises[e]
+      const { centre: c, radius: r } = boxes[e]
       let down = 0
       let up = 0
       for (const o of m.vertexOffsets) {
@@ -761,13 +774,20 @@ export function findLidClosures(model: Model): { morph: number; close: [number, 
   })
   const named = new Set([...BOTH, ...LEFT, ...RIGHT])
   const out: { morph: number; close: [number, number] }[] = []
+  // Shut is the plain blink's travel (まばたき, or that eye's wink), not the
+  // furthest any named expression goes: はぅ pulls the lids well past shut, and
+  // measured against it a full blink read as three quarters closed.
   const full = [0, 1].map((e) => {
+    for (const name of [...PLAIN, ...(e === 0 ? LEFT : RIGHT)]) {
+      const i = morphs.findIndex((m) => m.name === name)
+      if (i >= 0 && travel[i][e] > 0) return travel[i][e]
+    }
     const blink = Math.max(0, ...morphs.map((m, i) => (named.has(m.name) ? travel[i][e] : 0)))
     return blink > 0 ? blink : Math.max(0, ...travel.map((t) => t[e]))
   })
   travel.forEach((t, i) => {
     const name = byName(morphs[i].name)
-    const close = [0, 1].map((e) => (full[e] > found.irises[e].radius[1] * 0.3 ? Math.min(1, t[e] / full[e]) : name[e])) as [number, number]
+    const close = [0, 1].map((e) => (full[e] > boxes[e].radius[1] * 0.3 ? Math.min(1, t[e] / full[e]) : name[e])) as [number, number]
     if (close[0] > 0.05 || close[1] > 0.05) out.push({ morph: i, close })
   })
   return out
