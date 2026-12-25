@@ -588,7 +588,8 @@ fn rzEyeSpill(p: vec3f) -> f32 {
     let open = select(lids - floor(lids / 256.0) * 256.0, floor(lids / 256.0), i == 1u) / 255.0;
     s = max(s, open * (exp(-d2 / 4.0) * 0.55 + exp(-d2 / 1.0) * 0.45));
   }
-  return s;
+  // Denser as it is drawn in: the same light in less room, thinner spread wide.
+  return s * clamp(1.0 / max(e[6].w, 0.01), 0.5, 2.5);
 }
 
 /**

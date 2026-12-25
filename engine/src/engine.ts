@@ -17003,7 +17003,7 @@ fn neutral(color: vec3f) -> vec3f {
     inst.eyeGlow = options && {
       strength: Math.max(0, Math.min(8, finite(options.strength, 1))),
       color: [0, 1, 2].map((i) => Math.max(0, finite(options.color?.[i], 1))) as [number, number, number],
-      range: Math.max(0.25, Math.min(3, finite(options.range, 1))),
+      range: Math.max(0.1, Math.min(5, finite(options.range, 1))),
     }
     return this.writeEyeBlock(inst)
   }

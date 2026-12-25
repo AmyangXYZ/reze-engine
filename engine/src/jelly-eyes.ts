@@ -667,7 +667,7 @@ export interface EyeGlowOptions {
   /** A tint on the light, linear RGB. White (the default): the iris's own colour. */
   color?: [number, number, number]
   /** How far the light reaches over her face and hair, as a multiple of the
-   *  usual: 0.25 to 3. Default 1. */
+   *  usual: 0.1 to 5, denser the closer it is drawn in. Default 1. */
   range?: number
 }
 
