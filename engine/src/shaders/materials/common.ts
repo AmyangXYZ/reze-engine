@@ -551,7 +551,7 @@ fn _rzCastShadow(wp: vec3f) -> f32 {
 //               [3] its colour (linear), glow
 //               [4] shake (its speed in w), the glow's strength (0 is off),
 //                   the highlight's turn in radians (z)
-//               [5] the glow's tint (linear)
+//               [5] the glow's tint (linear), how open the lids are (left + right·256, each 0..255)
 //               [6] the light the glow throws on what is round the eyes,
 //                   how far it reaches (w)
 ${OBJECT_LIGHT_STRUCT_WGSL}
@@ -572,12 +572,21 @@ fn rzEyeSpill(p: vec3f) -> f32 {
   for (var i = 0u; i < 2u; i++) {
     let r = e[i].w;
     if (r <= 0.0) { continue; }
-    let d = (p - e[i].xyz) / r;
+    let near = (p - e[i].xyz) / r;
+    // Even over the eye's own surround: the lids and lashes sit on the iris,
+    // and a peak there reads as light coming through the lid. They take what
+    // the skin just past them takes, no more and no less.
+    let q = length(vec2f(near.x / 2.2, near.y / 1.2));
+    let d = near * max(1.0, 1.3 / max(q, 0.01));
     // Wide across the face, shallow in depth: a fringe in front takes it, the
     // skull behind does not.
     let reach = max(e[6].w, 0.01);
     let d2 = (dot(d.xy, d.xy) + d.z * d.z * 0.35) / (reach * reach);
-    s = max(s, exp(-d2 / 4.0) * 0.55 + exp(-d2 / 1.0) * 0.45);
+    // How open its lids are (0..255, the left eye in the low byte): a shut
+    // eye throws nothing.
+    let lids = e[5].w;
+    let open = select(lids - floor(lids / 256.0) * 256.0, floor(lids / 256.0), i == 1u) / 255.0;
+    s = max(s, open * (exp(-d2 / 4.0) * 0.55 + exp(-d2 / 1.0) * 0.45));
   }
   return s;
 }

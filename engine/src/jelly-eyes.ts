@@ -713,6 +713,53 @@ export function findIrisRest(model: Model): { irises: [IrisRest, IrisRest]; mate
   return { irises: [one(rest[0]), one(rest[1])], materials, vertsByMaterial }
 }
 
+/**
+ * How far each expression shuts each eye, 0..1: every vertex morph that moves
+ * the lids over an iris, measured by how far it carries the skin just above
+ * the iris down and the skin just below it up. A full blink is the measure of
+ * shut (the named blink when the model has one, the furthest-closing morph
+ * otherwise), so a smile or half-lidded eyes count for the share they close.
+ * Read against the effective weights, which resolve the group morphs.
+ */
+export function findLidClosures(model: Model): { morph: number; close: [number, number] }[] {
+  const found = findIrisRest(model)
+  if (!found) return []
+  const iris = new Set(found.vertsByMaterial.flat())
+  const { positions } = model.getGeometry()
+  const morphs = model.getMorphing().morphs
+  const travel: [number, number][] = morphs.map(() => [0, 0])
+  morphs.forEach((m, i) => {
+    if (m.type !== 1) return
+    for (let e = 0; e < 2; e++) {
+      const { centre: c, radius: r } = found.irises[e]
+      let down = 0
+      let up = 0
+      for (const o of m.vertexOffsets) {
+        if (iris.has(o.vertexIndex)) continue
+        const x = positions[o.vertexIndex * 3] - c[0]
+        const y = positions[o.vertexIndex * 3 + 1] - c[1]
+        const z = positions[o.vertexIndex * 3 + 2] - c[2]
+        if (Math.abs(x) > r[0] || Math.abs(y) > r[1] * 2 || Math.abs(z) > r[0] * 4) continue
+        const dy = o.positionOffset[1]
+        if (y > 0) down = Math.max(down, -dy)
+        else up = Math.max(up, dy)
+      }
+      travel[i][e] = down + up
+    }
+  })
+  const named = new Set([...BOTH, ...LEFT, ...RIGHT])
+  const out: { morph: number; close: [number, number] }[] = []
+  const full = [0, 1].map((e) => {
+    const blink = Math.max(0, ...morphs.map((m, i) => (named.has(m.name) ? travel[i][e] : 0)))
+    return blink > 0 ? blink : Math.max(0, ...travel.map((t) => t[e]))
+  })
+  travel.forEach((t, i) => {
+    const close = [0, 1].map((e) => (full[e] > found.irises[e].radius[1] * 0.3 ? Math.min(1, t[e] / full[e]) : 0)) as [number, number]
+    if (close[0] > 0.05 || close[1] > 0.05) out.push({ morph: i, close })
+  })
+  return out
+}
+
 export function clampStrength(s: number | undefined): number {
   return Math.max(0, Math.min(2, s ?? 1))
 }

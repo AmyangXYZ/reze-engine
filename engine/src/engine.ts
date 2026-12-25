@@ -48,7 +48,7 @@ import {
 } from "./effect-schedule"
 import { parentKeySpan, type ModelParentKey } from "./parent-keys"
 import { EYE_STENCIL_BITS, EYE_STENCIL_REFERENCE, NO_EYE_BIT, onEyeBit } from "./eye-stencil"
-import { JellyEyes, clampStrength, clearJellyEyes, findIrisRest, type EyeGlowOptions, type EyeHighlightOptions, type JellyEyeOptions } from "./jelly-eyes"
+import { JellyEyes, clampStrength, clearJellyEyes, findIrisRest, findLidClosures, type EyeGlowOptions, type EyeHighlightOptions, type JellyEyeOptions } from "./jelly-eyes"
 import { NativeHost } from "./unity/host"
 import { NativeLooks, type NativeLook } from "./unity/looks"
 import { NativeStage, type NativeStageLights, type NativeStagePackage, type NativeStageReader } from "./unity/stage"
@@ -1233,6 +1233,9 @@ interface ModelInstance {
   eyeHighlight: Required<EyeHighlightOptions> | null
   /** Its glowing eyes as set — see setModelEyeGlow. */
   eyeGlow: Required<EyeGlowOptions> | null
+  /** While its eyes glow: how far each expression shuts each eye, so the lids
+   *  cut the light they throw — see findLidClosures. */
+  eyeLids: { morph: number; close: [number, number] }[] | null
   /** Her eyes show through her hair (the eye's stencil stamp and the hair's
    *  faint over-eyes pass). Off, her hair covers them as any surface would —
    *  see setModelSeeThroughHair. */
@@ -17031,6 +17034,9 @@ fn neutral(color: vec3f) -> vec3f {
         o.set([hl?.shake ?? 0, glow?.strength ?? 0, ((hl?.rotation ?? 0) * Math.PI) / 180, hl?.shakeSpeed ?? 1], 708)
         if (glow) {
           o.set(glow.color, 712)
+          // Both eyes open until the frame's lids say otherwise.
+          o[715] = 255 + 255 * 256
+          inst.eyeLids ??= findLidClosures(inst.model)
           // The light they throw: the iris's own colour, turned to the tint by
           // as much as the tint is a colour, as the iris's own glow is.
           const iris = this.irisColour(inst, found.materials, found.vertsByMaterial)
@@ -17040,6 +17046,7 @@ fn neutral(color: vec3f) -> vec3f {
         }
       } else ok = false
     }
+    if (!glow) inst.eyeLids = null
     this.device.queue.writeBuffer(inst.lightBuffer, 692 * 4, o, 692, 28)
     return ok
   }
@@ -17195,6 +17202,22 @@ fn neutral(color: vec3f) -> vec3f {
         inst.jellyEyes.step(deltaTime, inst.model)
         inst.jellyEyes.write(inst.objectLight)
         this.device.queue.writeBuffer(inst.lightBuffer, 48 * 4, inst.objectLight, 48, 48)
+      }
+      // The lids over glowing eyes: how open each is, 0..255, the two in one float.
+      if (inst.eyeGlow && inst.eyeLids?.length) {
+        const w = inst.model.getEffectiveMorphWeights()
+        let l = 0
+        let r = 0
+        for (const lid of inst.eyeLids) {
+          const k = w[lid.morph] ?? 0
+          l += k * lid.close[0]
+          r += k * lid.close[1]
+        }
+        const packed = Math.round((1 - Math.min(1, l)) * 255) + Math.round((1 - Math.min(1, r)) * 255) * 256
+        if (packed !== inst.objectLight[715]) {
+          inst.objectLight[715] = packed
+          this.device.queue.writeBuffer(inst.lightBuffer, 715 * 4, inst.objectLight, 715, 1)
+        }
       }
       animMs += performance.now() - tAnim
       // Material morphs ride the same weight change as vertex morphs but land in
@@ -18594,6 +18617,7 @@ fn neutral(color: vec3f) -> vec3f {
       jellyEyes: null,
       eyeHighlight: null,
       eyeGlow: null,
+      eyeLids: null,
       seeThroughHair: true,
       eyeBit: NO_EYE_BIT,
       basePath,
