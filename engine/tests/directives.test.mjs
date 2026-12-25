@@ -257,3 +257,10 @@ test("#font is a CSS font without its size, with an optional tracking", () => {
   assert.deepEqual(ok("#font serif — the face\n").font, { css: "serif", tracking: 0 })
   assert.equal(ok("").font, null)
 })
+
+test("#font size sets the rows' height, after tracking and before cells", () => {
+  assert.deepEqual(ok("#font bold Arial, sans-serif size 320\n").font, { css: "bold Arial, sans-serif", tracking: 0, size: 320 })
+  assert.deepEqual(ok("#font serif tracking -0.02 size 256 cells\n").font, { css: "serif", tracking: -0.02, cells: true, size: 256 })
+  assert.match(parseDirectives("#font serif size 9000\n").errors[0], /size 256/)
+  assert.match(parseDirectives("#font serif size 100.5\n").errors[0], /size 256/)
+})

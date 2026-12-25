@@ -67,7 +67,7 @@ import {
 import { packHalf, type HdrImage } from "./hdr"
 import { evalIrradianceSH, projectIrradianceSH, gradientIrradianceSH } from "./ibl"
 import { LYRIC_ATLAS_MAX_H, LYRIC_ATLAS_MAX_W, LYRICS_FLOATS, lyricsApi, packLyrics, type LyricAtlasInput, type LyricLine, type LyricRect } from "./shaders/lyrics-api"
-import { effectTextFont, effectTextWgsl, rasterEffectText, EFFECT_TEXT_PX, type EffectTextFont } from "./shaders/text-api"
+import { effectTextFont, effectTextPx, effectTextWgsl, rasterEffectText, type EffectTextFont } from "./shaders/text-api"
 import {
   sceneTargets as sceneTargetsFor,
   sceneColorFormats,
@@ -7145,7 +7145,7 @@ fn neutral(color: vec3f) -> vec3f {
     const paramsWgsl = (binding: number, text = false) =>
       entries.length
         ? `struct EffectParams {\n${fields.join("\n")}\n}\n@group(0) @binding(${binding}) var<uniform> params: EffectParams;\n${boneWgsl}` +
-          effectTextWgsl(textNames, text, EFFECT_TEXT_BINDING, "_rzGridSamp")
+          effectTextWgsl(textNames, text, EFFECT_TEXT_BINDING, "_rzGridSamp", effectTextPx(d.font))
         : ""
     const paramsDecl = paramsWgsl(EFFECT_PARAMS_BINDING, true)
 
@@ -9612,7 +9612,7 @@ fn neutral(color: vec3f) -> vec3f {
     if (fx.paramsBuffer) this.device.queue.writeBuffer(fx.paramsBuffer, 0, fx.paramsData)
     const fonts = typeof document !== "undefined" ? document.fonts : undefined
     if (!fontLoaded && fonts && t.font) {
-      const css = effectTextFont(t.font, EFFECT_TEXT_PX)
+      const css = effectTextFont(t.font, effectTextPx(t.font))
       if (!fonts.check(css, [...t.strings].join(""))) {
         fonts
           .load(css, [...t.strings].join(""))

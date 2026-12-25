@@ -16,24 +16,30 @@
 
 import type { LyricRect } from "./lyrics-api"
 
-/** The font size the rows are set at, in texels. A boss's name drawn 60 pixels
- *  tall on a 4K frame is still minified from this. */
+/** The font size the rows are set at, in texels, unless `#font ... size` asks
+ *  for another. A boss's name drawn 60 pixels tall on a 4K frame is still
+ *  minified from this; type that fills the frame asks for more. */
 export const EFFECT_TEXT_PX = 96
 const PAD = 8
 const MAX_W = 4096
 const MAX_H = 8192
 
-export type EffectTextFont = { css: string; tracking: number; cells?: boolean } | null
+export type EffectTextFont = { css: string; tracking: number; cells?: boolean; size?: number } | null
+
+/** The size a font's rows are set at: its own `size`, or the usual one. */
+export function effectTextPx(font: EffectTextFont): number {
+  return font?.size ?? EFFECT_TEXT_PX
+}
 
 /** The most characters a `cells` row holds: what fits the sheet at full size. */
 export const EFFECT_TEXT_CELLS = Math.floor((MAX_W - PAD * 2) / EFFECT_TEXT_PX)
 
 /** A `cells` row's characters: whole ones (an emoji, a letter with its marks),
- *  spaces dropped, no more than fit. */
-export function effectTextCells(s: string): string[] {
+ *  spaces dropped, no more than fit at `px` a cell. */
+export function effectTextCells(s: string, px: number = EFFECT_TEXT_PX): string[] {
   const Seg = (Intl as { Segmenter?: new (l?: string, o?: { granularity: string }) => { segment(s: string): Iterable<{ segment: string }> } }).Segmenter
   const all = Seg ? Array.from(new Seg(undefined, { granularity: "grapheme" }).segment(s), (g) => g.segment) : Array.from(s)
-  return all.filter((c) => c.trim().length > 0).slice(0, EFFECT_TEXT_CELLS)
+  return all.filter((c) => c.trim().length > 0).slice(0, Math.floor((MAX_W - PAD * 2) / px))
 }
 
 /** The CSS font for a size: `#font`'s words with the size put where CSS wants
@@ -80,26 +86,27 @@ export function rasterEffectText(strings: readonly string[], font: EffectTextFon
   const list = [...new Set(strings.filter((s) => s.length > 0))]
   const probe = canvas2d(1, 1)
   if (!probe) return null
-  const css = effectTextFont(font, EFFECT_TEXT_PX)
-  const tracking = (font?.tracking ?? 0) * EFFECT_TEXT_PX
+  const FULL = effectTextPx(font)
+  const css = effectTextFont(font, FULL)
+  const tracking = (font?.tracking ?? 0) * FULL
   const setUp = (ctx: Ctx2D, px: number) => {
-    ctx.font = px === EFFECT_TEXT_PX ? css : effectTextFont(font, px)
-    if ("letterSpacing" in ctx) (ctx as { letterSpacing: string }).letterSpacing = `${(tracking * px) / EFFECT_TEXT_PX}px`
+    ctx.font = px === FULL ? css : effectTextFont(font, px)
+    if ("letterSpacing" in ctx) (ctx as { letterSpacing: string }).letterSpacing = `${(tracking * px) / FULL}px`
     ctx.textBaseline = "alphabetic"
     ctx.textAlign = "left"
   }
-  setUp(probe.ctx, EFFECT_TEXT_PX)
+  setUp(probe.ctx, FULL)
   const box = probe.ctx.measureText("Hg国")
-  const ascent = Math.ceil(box.fontBoundingBoxAscent || EFFECT_TEXT_PX * 0.9)
-  const descent = Math.ceil(box.fontBoundingBoxDescent || EFFECT_TEXT_PX * 0.25)
+  const ascent = Math.ceil(box.fontBoundingBoxAscent || FULL * 0.9)
+  const descent = Math.ceil(box.fontBoundingBoxDescent || FULL * 0.25)
   const rowH = ascent + descent + PAD * 2
   const cells = font?.cells === true
   const rows = list.map((s) => {
-    if (cells) return { s, px: EFFECT_TEXT_PX, w: effectTextCells(s).length * EFFECT_TEXT_PX + PAD * 2 }
+    if (cells) return { s, px: FULL, w: effectTextCells(s, FULL).length * FULL + PAD * 2 }
     // Tracking adds after every glyph, the last one too; trim it off the box.
     const w = probe.ctx.measureText(s).width - tracking
-    const px = w + PAD * 2 > MAX_W ? Math.floor((EFFECT_TEXT_PX * (MAX_W - PAD * 2)) / w) : EFFECT_TEXT_PX
-    return { s, px, w: Math.min(MAX_W, Math.ceil((w * px) / EFFECT_TEXT_PX) + PAD * 2) }
+    const px = w + PAD * 2 > MAX_W ? Math.floor((FULL * (MAX_W - PAD * 2)) / w) : FULL
+    return { s, px, w: Math.min(MAX_W, Math.ceil((w * px) / FULL) + PAD * 2) }
   })
   const width = Math.max(1, ...rows.map((r) => r.w))
   const height = Math.max(1, Math.min(MAX_H, rows.length * rowH))
@@ -114,12 +121,12 @@ export function rasterEffectText(strings: readonly string[], font: EffectTextFon
     if (top + rowH > height) return
     setUp(ctx, r.px)
     // A smaller row stays centred on the same baseline band.
-    const base = top + rowH / 2 + ((ascent - descent) * r.px) / (2 * EFFECT_TEXT_PX)
+    const base = top + rowH / 2 + ((ascent - descent) * r.px) / (2 * FULL)
     if (cells) {
       // Each character centred in its own em square; a wide one is squeezed in.
       if ("letterSpacing" in ctx) (ctx as { letterSpacing: string }).letterSpacing = "0px"
       ctx.textAlign = "center"
-      effectTextCells(r.s).forEach((c, k) => ctx.fillText(c, PAD + (k + 0.5) * EFFECT_TEXT_PX, base, EFFECT_TEXT_PX))
+      effectTextCells(r.s, FULL).forEach((c, k) => ctx.fillText(c, PAD + (k + 0.5) * FULL, base, FULL))
     } else ctx.fillText(r.s, PAD, base)
     rects.set(r.s, [0, top / height, r.w / width, (top + rowH) / height])
   })
@@ -131,7 +138,7 @@ export function rasterEffectText(strings: readonly string[], font: EffectTextFon
  * across the string's own box, y up, like rzLyricText; the answer is glyph
  * coverage. textureSampleLevel, so it is legal after any branch.
  */
-export function effectTextWgsl(names: readonly string[], real: boolean, binding: number, sampler: string): string {
+export function effectTextWgsl(names: readonly string[], real: boolean, binding: number, sampler: string, px: number = EFFECT_TEXT_PX): string {
   if (names.length === 0) return ""
   if (!real) {
     return names
@@ -155,11 +162,11 @@ fn _rzTextAspect(r: vec4f) -> f32 {
   return ((r.z - r.x) * dim.x) / (h * dim.y);
 }
 
-// With "#font ... cells": how many squares the row holds, each ${EFFECT_TEXT_PX} texels
+// With "#font ... cells": how many squares the row holds, each ${px} texels
 // wide inside a ${PAD}-texel margin.
 fn _rzTextCount(r: vec4f) -> f32 {
   let w = (r.z - r.x) * f32(textureDimensions(_rzEffectText).x);
-  return max(round((w - ${PAD * 2}.0) / ${EFFECT_TEXT_PX}.0), 0.0);
+  return max(round((w - ${PAD * 2}.0) / ${px}.0), 0.0);
 }
 ` +
     names

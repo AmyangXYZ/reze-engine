@@ -199,9 +199,11 @@ export type EffectDirectives = {
    * tracking 0.12`. Null sets them in the platform's serif. A last word
    * `cells` sets every character in its own square, one em wide, side by side
    * (spaces dropped), so an effect can pick them out one at a time whatever
-   * the script: rzTextCount_NAME() says how many.
+   * the script: rzTextCount_NAME() says how many. `size <px>` (32 to 512)
+   * sets the rows that many texels tall instead of 96, for type drawn large:
+   * it goes after `tracking` and before `cells`.
    */
-  font: { css: string; tracking: number; cells?: boolean } | null
+  font: { css: string; tracking: number; cells?: boolean; size?: number } | null
   /**
    * How long ONE firing of this effect lasts, in seconds. 0 = undeclared.
    *
@@ -608,14 +610,16 @@ export function parseDirectives(wgsl: string): DirectiveResult {
         const words = args.join(" ")
         // A last word "cells" sets each character in its own square.
         const cells = /\s+cells$/.test(words)
-        const m = /^(.*?)(?:\s+tracking\s+(-?[\d.]+))?$/.exec(cells ? words.replace(/\s+cells$/, "") : words)
+        // Before it, "size <px>": the rows' height in texels, for type drawn large.
+        const m = /^(.*?)(?:\s+tracking\s+(-?[\d.]+))?(?:\s+size\s+(-?[\d.]+))?$/.exec(cells ? words.replace(/\s+cells$/, "") : words)
         const css = (m?.[1] ?? "").trim()
         const tracking = m?.[2] !== undefined ? num(m[2]) : 0
-        if (!css || tracking === null) {
-          errors.push(`${at}: #font takes a CSS font without its size, like "500 Georgia, serif", and optionally "tracking 0.1" and "cells"`)
+        const size = m?.[3] !== undefined ? num(m[3]) : undefined
+        if (!css || tracking === null || size === null || (size !== undefined && (!Number.isInteger(size) || size < 32 || size > 512))) {
+          errors.push(`${at}: #font takes a CSS font without its size, like "500 Georgia, serif", and optionally "tracking 0.1", "size 256" (the rows' height in texels, 32 to 512) and "cells"`)
           return
         }
-        d.font = cells ? { css, tracking, cells } : { css, tracking }
+        d.font = { css, tracking, ...(cells ? { cells } : {}), ...(size !== undefined ? { size } : {}) }
         return
       }
       case "duration": {
