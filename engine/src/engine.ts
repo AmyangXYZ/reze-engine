@@ -545,6 +545,8 @@ const TRAIL_DT = 1 / TRAIL_HZ
 /** vec4 slots: four subjects × 3, then anchors × four subjects × 3, then the
  *  trails — slot-major, four subjects each, TRAIL_SAMPLES apiece. */
 const CAST_SUBJECT_VEC4S = MAX_EFFECT_SUBJECTS * EFFECT_SUBJECT_VEC4S
+/** How far each of MMD's five vowel shapes opens the mouth, あ fully. */
+const MOUTH_OPEN: Record<string, number> = { あ: 1, お: 0.85, え: 0.6, う: 0.45, い: 0.35 }
 const CAST_ANCHOR_VEC4S = MAX_EFFECT_ANCHORS * MAX_EFFECT_SUBJECTS * 3
 const CAST_TRAIL_BASE = EFFECT_TRAIL_BASE
 const CAST_VEC4S = CAST_TRAIL_BASE + MAX_EFFECT_ANCHORS * MAX_EFFECT_SUBJECTS * TRAIL_SAMPLES
@@ -1236,6 +1238,12 @@ interface ModelInstance {
   /** While its eyes glow: how far each expression shuts each eye, so the lids
    *  cut the light they throw — see findLidClosures. */
   eyeLids: { morph: number; close: [number, number] }[] | null
+  /** The same measure kept for the effects it is a subject of (RzSubject.lids):
+   *  found the first time one asks, then kept. Undefined until then. */
+  castLids?: { morph: number; close: [number, number] }[]
+  /** Its mouth shapes for the same (RzSubject.mouth): the five vowel morphs it
+   *  has, each with how far it opens the mouth. Undefined until first asked. */
+  castMouth?: { morph: number; open: number }[]
   /** Her eyes show through her hair (the eye's stencil stamp and the hair's
    *  faint over-eyes pass). Off, her hair covers them as any surface would —
    *  see setModelSeeThroughHair. */
@@ -24000,6 +24008,36 @@ fn neutral(color: vec3f) -> vec3f {
     cd[b + 9] = floorY + height * 0.5
     cd[b + 10] = pz
     cd[b + 11] = height * 0.75
+    // How open each eye is (RzSubject.lids): 0..255 each, the left in the low
+    // byte, as the glowing eyes carry it. Open on a model with no eyes found.
+    {
+      inst.castLids ??= findLidClosures(m)
+      let l = 0
+      let r = 0
+      if (inst.castLids.length) {
+        const w = m.getEffectiveMorphWeights()
+        for (const lid of inst.castLids) {
+          const k = w[lid.morph] ?? 0
+          l += k * lid.close[0]
+          r += k * lid.close[1]
+        }
+      }
+      // ...and how open her mouth is (RzSubject.mouth), in the third byte: the
+      // vowel shapes lip sync and motions drive, each by how far it parts the lips.
+      inst.castMouth ??= m
+        .getMorphing()
+        .morphs.map((morph, i) => ({ morph: i, open: MOUTH_OPEN[morph.name] ?? 0 }))
+        .filter((v) => v.open > 0)
+      let mouth = 0
+      if (inst.castMouth.length) {
+        const w = m.getEffectiveMorphWeights()
+        for (const v of inst.castMouth) mouth += (w[v.morph] ?? 0) * v.open
+      }
+      cd[b + 19] =
+        Math.round((1 - Math.min(1, Math.max(0, l))) * 255) +
+        Math.round((1 - Math.min(1, Math.max(0, r))) * 255) * 256 +
+        Math.round(Math.min(1, Math.max(0, mouth)) * 255) * 65536
+    }
     // Her parts' dissolve, for what leaves the edge (RzSubject.parts).
     {
       const enc = inst.partsDissolve < 0.9995 ? this.encodeDissolve(inst, inst.partsDissolve, true) : 1

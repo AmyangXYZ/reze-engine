@@ -88,6 +88,18 @@ struct RzSubject {
    * What leaves the edge (sparks, embers) is put there with this.
    */
   parts: vec3f,
+  /**
+   * How OPEN each eye is: x her left, y her right, 1 open and 0 shut. Measured
+   * from her own expressions (a blink, a wink, a smile that half closes them),
+   * so a mark on an eye can close with it. (1, 1) on a model with no eyes found.
+   */
+  lids: vec2f,
+  /**
+   * How open her MOUTH is, 0 shut to 1 wide: the vowel shapes a motion or lip
+   * sync drives (あ fully, い a little). What leaves a mouth as she sings — a
+   * breath, a note, a bubble — goes by this. 0 on a model without those shapes.
+   */
+  mouth: f32,
   /** False past the end of the cast, and every field is then zero. */
   valid: bool,
 }
@@ -164,6 +176,11 @@ fn rzSubject(i: i32) -> RzSubject {
   s.gaze = _rzCast[b + 3].xyz;
   s.looking = _rzCast[b + 3].w > 0.5;
   s.parts = _rzCast[b + 4].xyz;
+  // Three bytes in one float: her left lid, her right lid, her mouth.
+  let face = _rzCast[b + 4].w;
+  let hi = floor(face / 256.0);
+  s.lids = vec2f(face - hi * 256.0, hi - floor(hi / 256.0) * 256.0) / 255.0;
+  s.mouth = floor(hi / 256.0) / 255.0;
   return s;
 }
 
