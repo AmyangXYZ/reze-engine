@@ -835,7 +835,8 @@ const dot = (a: number[], b: number[]) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2
  * The iris out of everything one eye carries: grouped by material, the group
  * whose centre is nearest the eye bone, and any other group centred on it
  * (within its own size) — layers of the same eye. Without materials (or a
- * bone), the set as it came.
+ * bone), the set as it came. `bone` is where to look: the eye bone's head, or
+ * where the other eye's iris says this one is.
  */
 function irisOnly(model: Model, set: number[], bone: [number, number, number] | null): number[] {
   const materials = model.getMaterials?.() ?? []
@@ -958,6 +959,32 @@ function findIrises(model: Model, l: number, r: number, both: number): [EyeRest,
   // A mesh elsewhere that the eye bones also carry — an expression overlay
   // above the eyes — is left out, or it stretches the "iris" past any iris.
   const sets: [number[], number[]] = [irisOnly(model, gathered[0], lHead), irisOnly(model, gathered[1], rHead)]
+  // The two irises are a pair. Where one came out under half the other's size
+  // it was not the iris but a small layer that happens to sit nearer the bone
+  // (流萤's left highlight: her eye bones are inward of the irises, and that
+  // highlight is on the inner side), so that eye is picked again, by where the
+  // other iris is, mirrored across her.
+  {
+    const box = (vs: number[]) => {
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity
+      for (const v of vs) {
+        minX = Math.min(minX, positions[v * 3])
+        maxX = Math.max(maxX, positions[v * 3])
+        minY = Math.min(minY, positions[v * 3 + 1])
+        maxY = Math.max(maxY, positions[v * 3 + 1])
+      }
+      return { x: (minX + maxX) / 2, y: (minY + maxY) / 2, size: maxX - minX + (maxY - minY) }
+    }
+    if (sets[0].length >= 3 && sets[1].length >= 3 && lHead && rHead) {
+      const b = [box(sets[0]), box(sets[1])]
+      const small: number = b[0].size < b[1].size * 0.5 ? 0 : b[1].size < b[0].size * 0.5 ? 1 : -1
+      if (small >= 0) {
+        const other = b[1 - small]
+        const mid = (lHead[0] + rHead[0]) / 2
+        sets[small] = irisOnly(model, gathered[small], [2 * mid - other.x, other.y, 0])
+      }
+    }
+  }
   const carried: [Map<number, number>, Map<number, number>] = [new Map(), new Map()]
   for (const side of [0, 1] as const) {
     for (const v of sets[side]) {
