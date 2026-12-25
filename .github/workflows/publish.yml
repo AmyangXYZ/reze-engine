@@ -1,0 +1,42 @@
+# Publishes a GitHub release's tarball to npm.
+#
+# A release is cut from reze-design (`npm run engine:release`), which packs the
+# engine and attaches reze-engine-<version>.tgz. The app installs that tarball
+# straight from the release, so nothing waits on npm; this job then puts the
+# SAME bytes on the registry for everyone else.
+#
+# No token and no 2FA prompt: npm trusted publishing (OIDC). It needs this
+# repository and this file's name (publish.yml) entered once under the
+# package's settings on npmjs.com → Trusted Publisher.
+name: Publish to npm
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to publish (v0.88.0)
+        required: true
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      # Trusted publishing needs npm 11.5.1 or later.
+      - run: npm install -g npm@latest
+      - name: Download the release's tarball
+        run: gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern 'reze-engine-*.tgz'
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - run: npm publish ./reze-engine-*.tgz

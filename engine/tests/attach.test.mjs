@@ -157,7 +157,11 @@ test("a prop is part of the cast's silhouette", () => {
   assert.match(seed, /@binding\(2\) var<storage, read> _rzSeedProps: array<u32>/, "the seed pass reads the prop ids")
   assert.match(seed, /if \(rzSeeds\(o, n\)\) \{ covered \+= 1\.0; \}/, "a prop's samples count as coverage")
   const write = engine.slice(engine.indexOf("  private writeCastSeedProps(): void {"), engine.indexOf("  private encodeCastDistance("))
-  assert.match(write, /inst\.isProp && inst\.model\.drawn/, "every visible prop seeds")
+  // The rule has one home, shared by the count and the fill. Since 0.84.2 it also
+  // takes cards and whatever hangs from someone.
+  const rule = engine.slice(engine.indexOf("  private seedsCastField("), engine.indexOf("  private writeCastSeedProps(): void {"))
+  assert.match(rule, /\(inst\.isProp \|\| inst\.isPlane \|\| inst\.parent !== null\) && inst\.model\.drawn/, "every visible prop seeds")
+  assert.match(write, /if \(!this\.seedsCastField\(inst\)\) return/, "and only those are written")
   assert.match(write, /data\[i\+\+\] = inst\.objectId/, "by the id its pixels carry")
   // Before the seed pass, which is now one per target set — the props seed every
   // one of them, because a prop belongs to whoever is holding it and the engine
