@@ -24058,7 +24058,6 @@ fn neutral(color: vec3f) -> vec3f {
       }
       cd[b + 17] = front
       cd[b + 18] = side
-      cd[b + 19] = 0
     }
     // Where she is looking — see RzSubject.gaze. Model space from the solve,
     // turned by the placement like every other direction in here.
