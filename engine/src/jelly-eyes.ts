@@ -41,6 +41,9 @@ export interface JellyEyeOptions {
 // the effective weights, so only the leaves need naming.
 const BOTH = ["まばたき", "笑い", "はぅ", "blink", "Blink", "eye_close", "Fcl_EYE_Close"]
 const LEFT = ["ウィンク", "ウィンク２", "ｳｨﾝｸ", "ｳｨﾝｸ２", "wink", "Wink", "blink_L", "Fcl_EYE_Close_L"]
+/** More names that shut both eyes, for findLidClosures' fallback only (the
+ *  jelly's own blink keeps to BOTH). */
+const SHUT = ["なごみ", "目閉じ", "眨眼", "闭眼", "閉眼"]
 const RIGHT = ["ウィンク右", "ウィンク２右", "ｳｨﾝｸ右", "ｳｨﾝｸ２右", "wink_R", "Wink_R", "blink_R", "Fcl_EYE_Close_R"]
 
 // The blink, as the MME runs it (its JellyEye_Settings.fxsub defaults). The
@@ -723,7 +726,16 @@ export function findIrisRest(model: Model): { irises: [IrisRest, IrisRest]; mate
  */
 export function findLidClosures(model: Model): { morph: number; close: [number, number] }[] {
   const found = findIrisRest(model)
-  if (!found) return []
+  // By NAME, for an eye the mesh cannot answer for (no iris found, or no lid
+  // skin near it): a morph named as a blink shuts the eye its name says.
+  const byName = (name: string): [number, number] =>
+    BOTH.includes(name) || SHUT.includes(name) ? [1, 1] : LEFT.includes(name) ? [1, 0] : RIGHT.includes(name) ? [0, 1] : [0, 0]
+  if (!found) {
+    return model
+      .getMorphing()
+      .morphs.map((m, i) => ({ morph: i, close: byName(m.name) }))
+      .filter((c) => c.close[0] > 0 || c.close[1] > 0)
+  }
   const iris = new Set(found.vertsByMaterial.flat())
   const { positions } = model.getGeometry()
   const morphs = model.getMorphing().morphs
@@ -754,7 +766,8 @@ export function findLidClosures(model: Model): { morph: number; close: [number, 
     return blink > 0 ? blink : Math.max(0, ...travel.map((t) => t[e]))
   })
   travel.forEach((t, i) => {
-    const close = [0, 1].map((e) => (full[e] > found.irises[e].radius[1] * 0.3 ? Math.min(1, t[e] / full[e]) : 0)) as [number, number]
+    const name = byName(morphs[i].name)
+    const close = [0, 1].map((e) => (full[e] > found.irises[e].radius[1] * 0.3 ? Math.min(1, t[e] / full[e]) : name[e])) as [number, number]
     if (close[0] > 0.05 || close[1] > 0.05) out.push({ morph: i, close })
   })
   return out
