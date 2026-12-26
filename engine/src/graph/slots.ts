@@ -337,7 +337,9 @@ ${ID_WRITE}  return out;
   // takes it, the hair over her brow included. Added as light, and weighted by
   // the fragment's own coverage (the target is premultiplied).
   const SPILL = `  if (objectLight.eye[4].y > 0.0) {
-    out.color = vec4f(out.color.rgb + objectLight.eye[6].rgb * (rzEyeSpill(input.restPos) * objectLight.eye[4].y * 0.9 * out.color.a), out.color.a);
+    // Stronger past the default strength: at 8 it throws half as much again.
+    let reach = 0.9 * (1.0 + 0.5 * smoothstep(1.0, 8.0, objectLight.eye[4].y));
+    out.color = vec4f(out.color.rgb + objectLight.eye[6].rgb * (rzEyeSpill(input.restPos) * objectLight.eye[4].y * reach * out.color.a), out.color.a);
   }\n`
   if (renderClass === "hair") {
     return `${ALBEDO}${RIM}  var outAlpha = ${alphaBase};
@@ -372,6 +374,13 @@ ${ID_WRITE}  return out;
     let tp = max(max(tint.r, tint.g), max(tint.b, 0.0001));
     let tc = 1.0 - min(min(tint.r, tint.g), tint.b) / tp;
     added = mix(added, tint * max(max(added.r, added.g), added.b) / tp, tc) * tp;
+    // A strong coloured glow takes the iris part of the way with it: red
+    // light added to a yellow-green iris is only orange, where blue on the
+    // same iris goes white. Part of the way only (two thirds at most): turned
+    // whole, the eye is one channel of light, which clips to a flat disc of
+    // the tint, and what is left of its own colour is what keeps its pattern.
+    // A white tint (tc 0) leaves it alone.
+    lit = mix(lit, tint / tp * peak, tc * 0.66 * smoothstep(0.0, 3.0, g));
     lit += added;
     let hc = objectLight.eye[3].rgb * objectLight.eye[2].x;
     let on = step(0.0001, objectLight.eye[2].x);
