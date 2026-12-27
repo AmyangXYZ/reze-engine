@@ -632,6 +632,20 @@ export class Model {
   /** Recovered post-step local rotations, kept OUT of localRotations on purpose. */
   private appendRotOverride: Quat[] | null = null
   private appendRotOverrideSet: Uint8Array | null = null
+  /** What each bone INHERITED last time it was posed: the rotation (xyzw) and
+   *  the move (xyz) its append parent gave it, after the ratio. A bone that
+   *  inherits from a bone that itself inherits takes this amount, as MMD does,
+   *  and not that bone's own keyed pose: a knee bend spread over helper bones
+   *  that follow ひざD, which only follows ひざ, reached none of them. */
+  private appendRotOut!: Float64Array
+  private appendMoveOut!: Float64Array
+  /** 1 where the bone's append parent itself inherits a rotation / a move. */
+  private appendRotChained!: Uint8Array
+  private appendMoveChained!: Uint8Array
+  /** The eye bones while the gaze pass runs: it writes the gaze into their own
+   *  rotation, so a bone inheriting from them reads that and not the amount. */
+  private appendOwnA = -1
+  private appendOwnB = -1
 
   // Bind-pose absolute (world) position per bone, xyz packed. Static (bindTranslation
   // accumulated down the hierarchy). Precomputed once so convertVMDTranslationToLocal
@@ -841,6 +855,20 @@ export class Model {
       }
     }
     this.deformOrder = order
+
+    this.appendRotOut = new Float64Array(n * 4)
+    for (let i = 0; i < n; i++) this.appendRotOut[i * 4 + 3] = 1
+    this.appendMoveOut = new Float64Array(n * 3)
+    this.appendRotChained = new Uint8Array(n)
+    this.appendMoveChained = new Uint8Array(n)
+    for (let i = 0; i < n; i++) {
+      const ap = bones[i].appendParentIndex
+      if (ap === undefined || ap < 0 || ap >= n || ap === i) continue
+      const pp = bones[ap].appendParentIndex
+      if (pp === undefined || pp < 0 || pp >= n) continue
+      if (bones[ap].appendRotate) this.appendRotChained[i] = 1
+      if (bones[ap].appendMove) this.appendMoveChained[i] = 1
+    }
 
     // The loader leaves `children` empty and says the skeleton build fills it.
     // Nothing did, so every bone read as a leaf — which is what a bone overlay
@@ -1912,7 +1940,10 @@ export class Model {
     // of those (左目2, a 付与 child), and a motion keying the eyes left it on
     // the motion's gaze: the full pass had already run.
     this.eyeSubset ??= this.eyeFollowers(both !== undefined ? [both, left, right] : [left, right])
+    this.appendOwnA = left
+    this.appendOwnB = right
     this.computeWorldMatrices(this.eyeSubset)
+    this.appendOwnA = this.appendOwnB = -1
   }
 
   /** The seeds, their descendants and their 付与 inheritors, transitively, in
@@ -3618,9 +3649,15 @@ export class Model {
             this.computeSingleBoneWorldMatrix(appendParentIdx, applyIK)
           }
 
-          const appendRot = localRot[appendParentIdx]
-          let ax = appendRot.x, ay = appendRot.y, az = appendRot.z
-          const aw = appendRot.w
+          let ax: number, ay: number, az: number, aw: number
+          if (this.appendRotChained[boneIndex]) {
+            const o = appendParentIdx * 4
+            const out = this.appendRotOut
+            ax = out[o]; ay = out[o + 1]; az = out[o + 2]; aw = out[o + 3]
+          } else {
+            const appendRot = localRot[appendParentIdx]
+            ax = appendRot.x; ay = appendRot.y; az = appendRot.z; aw = appendRot.w
+          }
           const absRatio = ratio < 0 ? -ratio : ratio
           if (ratio < 0) { ax = -ax; ay = -ay; az = -az }
 
@@ -3634,6 +3671,11 @@ export class Model {
           // left, which is a different rotation whenever a bone carries BOTH its
           // own key and an append — the twist bones, if a motion keys them.
           const sx = scratchQuat[1].x, sy = scratchQuat[1].y, sz = scratchQuat[1].z, sw = scratchQuat[1].w
+          {
+            const o = boneIndex * 4
+            const out = this.appendRotOut
+            out[o] = sx; out[o + 1] = sy; out[o + 2] = sz; out[o + 3] = sw
+          }
           const nx = fw * sx + fx * sw + fy * sz - fz * sy
           const ny = fw * sy - fx * sz + fy * sw + fz * sx
           const nz = fw * sz + fx * sy - fy * sx + fz * sw
@@ -3642,10 +3684,21 @@ export class Model {
         }
 
         if (b.appendMove) {
-          const appendTrans = localTrans[appendParentIdx]
-          addLocalTx = appendTrans.x * ratio
-          addLocalTy = appendTrans.y * ratio
-          addLocalTz = appendTrans.z * ratio
+          const mo = this.appendMoveOut
+          if (this.appendMoveChained[boneIndex]) {
+            const o = appendParentIdx * 3
+            addLocalTx = mo[o] * ratio
+            addLocalTy = mo[o + 1] * ratio
+            addLocalTz = mo[o + 2] * ratio
+          } else {
+            const appendTrans = localTrans[appendParentIdx]
+            addLocalTx = appendTrans.x * ratio
+            addLocalTy = appendTrans.y * ratio
+            addLocalTz = appendTrans.z * ratio
+          }
+          mo[boneIndex * 3] = addLocalTx
+          mo[boneIndex * 3 + 1] = addLocalTy
+          mo[boneIndex * 3 + 2] = addLocalTz
         }
       }
     }
@@ -3838,6 +3891,12 @@ export class Model {
     const primaryRootBind = this.primaryRootBind
     const override = this.appendRotOverride
     const overrideSet = this.appendRotOverrideSet
+    const rotOut = this.appendRotOut
+    const moveOut = this.appendMoveOut
+    const rotChained = this.appendRotChained
+    const moveChained = this.appendMoveChained
+    const ownA = this.appendOwnA
+    const ownB = this.appendOwnB
     for (let k = 0; k < count; k++) {
       const i = order[k]
       const b = bones[i]
@@ -3860,10 +3919,20 @@ export class Model {
             // whole point of the post-physics pass. localRotations still holds
             // the animated pose for that bone, which is exactly what must not
             // be inherited here.
-            const appendRot =
-              override && overrideSet && overrideSet[appendParentIdx] ? override[appendParentIdx] : localRot[appendParentIdx]
-            let ax = appendRot.x, ay = appendRot.y, az = appendRot.z
-            const aw = appendRot.w
+            //
+            // Otherwise, from a parent that itself inherits: the amount it
+            // inherited (appendRotOut), which is what MMD passes down a chain.
+            let ax: number, ay: number, az: number, aw: number
+            if (override && overrideSet && overrideSet[appendParentIdx]) {
+              const appendRot = override[appendParentIdx]
+              ax = appendRot.x; ay = appendRot.y; az = appendRot.z; aw = appendRot.w
+            } else if (rotChained[i] && appendParentIdx !== ownA && appendParentIdx !== ownB) {
+              const o = appendParentIdx * 4
+              ax = rotOut[o]; ay = rotOut[o + 1]; az = rotOut[o + 2]; aw = rotOut[o + 3]
+            } else {
+              const appendRot = localRot[appendParentIdx]
+              ax = appendRot.x; ay = appendRot.y; az = appendRot.z; aw = appendRot.w
+            }
             const absRatio = ratio < 0 ? -ratio : ratio
             if (ratio < 0) { ax = -ax; ay = -ay; az = -az }
 
@@ -3876,6 +3945,7 @@ export class Model {
             // left, which is a different rotation whenever a bone carries BOTH its
             // own key and an append — the twist bones, if a motion keys them.
             const sx = scratchQuat[1].x, sy = scratchQuat[1].y, sz = scratchQuat[1].z, sw = scratchQuat[1].w
+            rotOut[i * 4] = sx; rotOut[i * 4 + 1] = sy; rotOut[i * 4 + 2] = sz; rotOut[i * 4 + 3] = sw
             const nx = fw * sx + fx * sw + fy * sz - fz * sy
             const ny = fw * sy - fx * sz + fy * sw + fz * sx
             const nz = fw * sz + fx * sy - fy * sx + fz * sw
@@ -3884,11 +3954,21 @@ export class Model {
           }
 
           if (b.appendMove) {
-            const appendTrans = localTrans[appendParentIdx]
             const appendRatio = b.appendRatio ?? 1
-            addLocalTx = appendTrans.x * appendRatio
-            addLocalTy = appendTrans.y * appendRatio
-            addLocalTz = appendTrans.z * appendRatio
+            if (moveChained[i]) {
+              const o = appendParentIdx * 3
+              addLocalTx = moveOut[o] * appendRatio
+              addLocalTy = moveOut[o + 1] * appendRatio
+              addLocalTz = moveOut[o + 2] * appendRatio
+            } else {
+              const appendTrans = localTrans[appendParentIdx]
+              addLocalTx = appendTrans.x * appendRatio
+              addLocalTy = appendTrans.y * appendRatio
+              addLocalTz = appendTrans.z * appendRatio
+            }
+            moveOut[i * 3] = addLocalTx
+            moveOut[i * 3 + 1] = addLocalTy
+            moveOut[i * 3 + 2] = addLocalTz
           }
         }
       }
