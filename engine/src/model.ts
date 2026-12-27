@@ -3639,7 +3639,7 @@ export class Model {
       appendParentIdx < bones.length
 
     if (hasAppend) {
-      const ratio = b.appendRatio === undefined ? 1 : Math.max(-1, Math.min(1, b.appendRatio))
+      const ratio = b.appendRatio ?? 1
       const hasRatio = Math.abs(ratio) > 1e-6
 
       if (hasRatio) {
@@ -3910,7 +3910,7 @@ export class Model {
         (b.appendRotate || b.appendMove) && appendParentIdx !== undefined && appendParentIdx >= 0 && appendParentIdx < boneCount
 
       if (hasAppend) {
-        const ratio = b.appendRatio === undefined ? 1 : Math.max(-1, Math.min(1, b.appendRatio))
+        const ratio = b.appendRatio ?? 1
         const hasRatio = Math.abs(ratio) > 1e-6
 
         if (hasRatio) {

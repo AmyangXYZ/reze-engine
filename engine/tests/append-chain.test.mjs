@@ -85,3 +85,18 @@ test("one step of inheritance still reads the parent's own rotation", () => {
   m.update(0, false)
   assert.deepEqual(pos(m, "足首D"), pos(m, "足首"))
 })
+
+// Finger grip helpers follow at 1.1 to 1.3 and wing rigs at 2: MMD turns them
+// past the bone they follow. The ratio was clamped to 1 for rotation.
+test("a ratio above 1 turns the bone further than the one it follows", () => {
+  const m = rig([
+    { name: "元", parent: -1, at: [0, 0, 0] },
+    { name: "先", parent: 0, at: [0, 1, 0] },
+    { name: "倍", parent: -1, at: [0, 0, 0], append: 0, ratio: 2 },
+    { name: "倍先", parent: 2, at: [0, 1, 0] },
+  ])
+  m.rotateBones({ 元: aboutX(Math.PI / 4) })
+  m.update(0, false)
+  assert.deepEqual(pos(m, "先"), [0, 0.707, 0.707])
+  assert.deepEqual(pos(m, "倍先"), [0, 0, 1])
+})

@@ -1072,7 +1072,11 @@ interface DrawCall {
    *  own bind group (edge uniforms + diffuse texture for the alpha test). */
   /** The inverted hull: `pmx` when the PMX asked for an edge, `drawn` when it
    *  is drawn — the PMX's, or its style group's look's outline. */
-  outline?: { bindGroup: GPUBindGroup; pmx: boolean; drawn: boolean }
+  /** `lining`: a single-sided material its author gave no edge. A skirt's
+   *  inner lining is one: it faces inward, so its hull faces OUTWARD and wraps
+   *  the skirt in the outline's colour. A look's outline skips these, as the
+   *  author's own edge does. */
+  outline?: { bindGroup: GPUBindGroup; pmx: boolean; lining: boolean; drawn: boolean }
   /** MODEL-SPACE AABB over this material's index range, computed at load:
    *  [minX, minY, minZ, maxX, maxY, maxZ]. Usable for culling only while the
    *  owning model is rigid (see ModelInstance.rigid) — animation moves vertices
@@ -19390,7 +19394,7 @@ fn neutral(color: vec3f) -> vec3f {
           picture: textureView,
         })
         const outlineBindGroup = this.outlineBindGroup(`${prefix}outline: ${mat.name}`, outlineUniformBuffer, textureView, null)
-        outline = { bindGroup: outlineBindGroup, pmx: pmxEdge, drawn: pmxEdge }
+        outline = { bindGroup: outlineBindGroup, pmx: pmxEdge, lining: !pmxEdge && (mat.edgeFlag & 0x01) === 0, drawn: pmxEdge }
         if (!inst.outlineVertexBuffer) {
           const data = inst.model.getOutlineVertices()
           const buf = this.device.createBuffer({
@@ -22825,7 +22829,7 @@ fn neutral(color: vec3f) -> vec3f {
         if (dc.materialName !== name || !dc.outline) continue
         dc.outline.bindGroup = this.outlineBindGroup(`outline: ${name}`, hull.buffer, hull.picture, tint)
         this.bundlesDirty = true
-        const drawn = o ? o.width > 0 : dc.outline.pmx
+        const drawn = o ? o.width > 0 && !dc.outline.lining : dc.outline.pmx
         if (dc.outline.drawn !== drawn) {
           dc.outline.drawn = drawn
           this.bundlesDirty = true
