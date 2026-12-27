@@ -264,3 +264,9 @@ test("#font size sets the rows' height, after tracking and before cells", () => 
   assert.match(parseDirectives("#font serif size 9000\n").errors[0], /size 256/)
   assert.match(parseDirectives("#font serif size 100.5\n").errors[0], /size 256/)
 })
+
+test("#font cells NAME keeps the cells to the named dials", () => {
+  assert.deepEqual(ok("#font 600 Arial, sans-serif size 128 cells DIGITS\n").font, { css: "600 Arial, sans-serif", tracking: 0, cellsOf: ["DIGITS"], size: 128 })
+  assert.deepEqual(ok("#font serif tracking 0.1 cells _A _B\n").font, { css: "serif", tracking: 0.1, cellsOf: ["_A", "_B"] })
+  assert.deepEqual(ok("#font serif cells\n").font, { css: "serif", tracking: 0, cells: true })
+})

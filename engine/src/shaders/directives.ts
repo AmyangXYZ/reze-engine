@@ -201,9 +201,12 @@ export type EffectDirectives = {
    * (spaces dropped), so an effect can pick them out one at a time whatever
    * the script: rzTextCount_NAME() says how many. `size <px>` (32 to 512)
    * sets the rows that many texels tall instead of 96, for type drawn large:
-   * it goes after `tracking` and before `cells`.
+   * it goes after `tracking` and before `cells`. `cells NAME ...` sets only
+   * the named text dials in cells, each as wide as its row's widest character
+   * (figures at even steps beside running text): rzTextCell_NAME(i, uv) reads
+   * one, rzTextCellAspect_NAME() is its shape.
    */
-  font: { css: string; tracking: number; cells?: boolean; size?: number } | null
+  font: { css: string; tracking: number; cells?: boolean; cellsOf?: string[]; size?: number } | null
   /**
    * How long ONE firing of this effect lasts, in seconds. 0 = undeclared.
    *
@@ -609,17 +612,20 @@ export function parseDirectives(wgsl: string): DirectiveResult {
       case "font": {
         const words = args.join(" ")
         // A last word "cells" sets each character in its own square.
-        const cells = /\s+cells$/.test(words)
+        // Dial names after it keep the cells to those dials, fitted to their figures.
+        const tail = /\s+cells((?:\s+[A-Za-z_]\w*)*)$/.exec(words)
+        const cellsOf = tail?.[1].trim() ? tail[1].trim().split(/\s+/) : undefined
+        const cells = tail !== null && !cellsOf
         // Before it, "size <px>": the rows' height in texels, for type drawn large.
-        const m = /^(.*?)(?:\s+tracking\s+(-?[\d.]+))?(?:\s+size\s+(-?[\d.]+))?$/.exec(cells ? words.replace(/\s+cells$/, "") : words)
+        const m = /^(.*?)(?:\s+tracking\s+(-?[\d.]+))?(?:\s+size\s+(-?[\d.]+))?$/.exec(tail ? words.slice(0, tail.index) : words)
         const css = (m?.[1] ?? "").trim()
         const tracking = m?.[2] !== undefined ? num(m[2]) : 0
         const size = m?.[3] !== undefined ? num(m[3]) : undefined
         if (!css || tracking === null || size === null || (size !== undefined && (!Number.isInteger(size) || size < 32 || size > 512))) {
-          errors.push(`${at}: #font takes a CSS font without its size, like "500 Georgia, serif", and optionally "tracking 0.1", "size 256" (the rows' height in texels, 32 to 512) and "cells"`)
+          errors.push(`${at}: #font takes a CSS font without its size, like "500 Georgia, serif", and optionally "tracking 0.1", "size 256" (the rows' height in texels, 32 to 512) and "cells" or "cells NAME ..."`)
           return
         }
-        d.font = { css, tracking, ...(cells ? { cells } : {}), ...(size !== undefined ? { size } : {}) }
+        d.font = { css, tracking, ...(cells ? { cells } : {}), ...(cellsOf ? { cellsOf } : {}), ...(size !== undefined ? { size } : {}) }
         return
       }
       case "duration": {

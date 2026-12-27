@@ -10,6 +10,11 @@
 // included, which a glyph atlas cannot promise. The look — fill, edge, glow —
 // is the author's, in WGSL, from the coverage rzText_NAME answers.
 //
+// CELLS. `#font ... cells` sets every dial's characters in em squares (a
+// column of falling kana). `#font ... cells NAME ...` does it for the named
+// dials only, and FITS the cell to the row's widest character: the figures of
+// a clock beside a name set as running text, each read with rzTextCell_NAME.
+//
 // FIELD MODULE ONLY, where the picture is bound. Every other module the file is
 // spliced into gets stubs answering zero, so one effect file compiles in every
 // mount it has.
@@ -24,7 +29,22 @@ const PAD = 8
 const MAX_W = 4096
 const MAX_H = 8192
 
-export type EffectTextFont = { css: string; tracking: number; cells?: boolean; size?: number } | null
+export type EffectTextFont = { css: string; tracking: number; cells?: boolean; cellsOf?: string[]; size?: number } | null
+
+/** A string set as a row of FITTED cells (`#font ... cells NAME`) is kept in
+ *  the sheet under this mark before its words, so the same words in a plain
+ *  dial are another row. */
+export const EFFECT_TEXT_CELL_MARK = "\u0001"
+
+/** Whether `#font ... cells NAME ...` names this dial. */
+export function effectTextFitted(font: EffectTextFont, name: string): boolean {
+  return font?.cellsOf?.includes(name) === true
+}
+
+/** The key a dial's words are kept under in the sheet. */
+export function effectTextKey(font: EffectTextFont, name: string, words: string): string {
+  return words && effectTextFitted(font, name) ? EFFECT_TEXT_CELL_MARK + words : words
+}
 
 /** The size a font's rows are set at: its own `size`, or the usual one. */
 export function effectTextPx(font: EffectTextFont): number {
@@ -74,6 +94,8 @@ export type EffectTextSheet = {
   height: number
   /** Where each string sits: u0, vTop, u1, vBottom, in 0..1. */
   rects: Map<string, LyricRect>
+  /** How many cells each fitted row holds (keys carry EFFECT_TEXT_CELL_MARK). */
+  counts: Map<string, number>
 }
 
 /**
@@ -81,6 +103,11 @@ export type EffectTextSheet = {
  * (its ascent and descent, not the string's own ink), so two strings in one
  * face have one height and their aspects compare. A string too wide for the
  * sheet is set smaller in its own row rather than cut. Null without a canvas.
+ *
+ * A string that begins with EFFECT_TEXT_CELL_MARK is a row of FITTED cells:
+ * each character centred in a cell as wide as the row's widest character, so
+ * figures stand at even steps in the face's own spacing. Its rect is the cells
+ * alone, edge to edge, without the row's side margins.
  */
 export function rasterEffectText(strings: readonly string[], font: EffectTextFont): EffectTextSheet | null {
   const list = [...new Set(strings.filter((s) => s.length > 0))]
@@ -102,6 +129,14 @@ export function rasterEffectText(strings: readonly string[], font: EffectTextFon
   const rowH = ascent + descent + PAD * 2
   const cells = font?.cells === true
   const rows = list.map((s) => {
+    if (s.startsWith(EFFECT_TEXT_CELL_MARK)) {
+      if ("letterSpacing" in probe.ctx) (probe.ctx as { letterSpacing: string }).letterSpacing = "0px"
+      const all = effectTextCells(s.slice(1), 1)
+      const cw = Math.max(1, Math.ceil(Math.max(0, ...all.map((c) => probe.ctx.measureText(c).width))))
+      setUp(probe.ctx, FULL)
+      const chars = all.slice(0, Math.floor((MAX_W - PAD * 2) / cw))
+      return { s, px: FULL, w: chars.length * cw + PAD * 2, fitted: { chars, cw } }
+    }
     if (cells) return { s, px: FULL, w: effectTextCells(s, FULL).length * FULL + PAD * 2 }
     // Tracking adds after every glyph, the last one too; trim it off the box.
     const w = probe.ctx.measureText(s).width - tracking
@@ -116,12 +151,22 @@ export function rasterEffectText(strings: readonly string[], font: EffectTextFon
   ctx.clearRect(0, 0, width, height)
   ctx.fillStyle = "#ffffff"
   const rects = new Map<string, LyricRect>()
+  const counts = new Map<string, number>()
   rows.forEach((r, i) => {
     const top = i * rowH
     if (top + rowH > height) return
     setUp(ctx, r.px)
     // A smaller row stays centred on the same baseline band.
     const base = top + rowH / 2 + ((ascent - descent) * r.px) / (2 * FULL)
+    if ("fitted" in r && r.fitted) {
+      const { chars, cw } = r.fitted
+      if ("letterSpacing" in ctx) (ctx as { letterSpacing: string }).letterSpacing = "0px"
+      ctx.textAlign = "center"
+      chars.forEach((c, k) => ctx.fillText(c, PAD + (k + 0.5) * cw, base))
+      rects.set(r.s, [PAD / width, top / height, (PAD + chars.length * cw) / width, (top + rowH) / height])
+      counts.set(r.s, chars.length)
+      return
+    }
     if (cells) {
       // Each character centred in its own em square; a wide one is squeezed in.
       if ("letterSpacing" in ctx) (ctx as { letterSpacing: string }).letterSpacing = "0px"
@@ -130,7 +175,7 @@ export function rasterEffectText(strings: readonly string[], font: EffectTextFon
     } else ctx.fillText(r.s, PAD, base)
     rects.set(r.s, [0, top / height, r.w / width, (top + rowH) / height])
   })
-  return { source: sheet.canvas, width, height, rects }
+  return { source: sheet.canvas, width, height, rects, counts }
 }
 
 /**
@@ -138,11 +183,22 @@ export function rasterEffectText(strings: readonly string[], font: EffectTextFon
  * across the string's own box, y up, like rzLyricText; the answer is glyph
  * coverage. textureSampleLevel, so it is legal after any branch.
  */
-export function effectTextWgsl(names: readonly string[], real: boolean, binding: number, sampler: string, px: number = EFFECT_TEXT_PX): string {
+export function effectTextWgsl(
+  names: readonly string[],
+  real: boolean,
+  binding: number,
+  sampler: string,
+  px: number = EFFECT_TEXT_PX,
+  fitted: readonly string[] = [],
+): string {
   if (names.length === 0) return ""
   if (!real) {
     return names
-      .map((n) => `fn rzText_${n}(uv: vec2f) -> f32 { return 0.0; }\nfn rzTextAspect_${n}() -> f32 { return 1.0; }\nfn rzTextCount_${n}() -> f32 { return 0.0; }\n`)
+      .map(
+        (n) =>
+          `fn rzText_${n}(uv: vec2f) -> f32 { return 0.0; }\nfn rzTextAspect_${n}() -> f32 { return 1.0; }\nfn rzTextCount_${n}() -> f32 { return 0.0; }\n` +
+          (fitted.includes(n) ? `fn rzTextCell_${n}(i: i32, uv: vec2f) -> f32 { return 0.0; }\nfn rzTextCellAspect_${n}() -> f32 { return 1.0; }\n` : ""),
+      )
       .join("")
   }
   return (
@@ -170,7 +226,16 @@ fn _rzTextCount(r: vec4f) -> f32 {
 }
 ` +
     names
-      .map((n) => `fn rzText_${n}(uv: vec2f) -> f32 { return _rzTextAt(params.${n}, uv); }\nfn rzTextAspect_${n}() -> f32 { return _rzTextAspect(params.${n}); }\nfn rzTextCount_${n}() -> f32 { return _rzTextCount(params.${n}); }\n`)
+      .map((n) =>
+        fitted.includes(n)
+          ? // "#font ... cells NAME": the row is fitted cells edge to edge. One
+            // cell over its own box, the cell's width over its height, and the
+            // count the engine wrote beside the rect.
+            `fn rzText_${n}(uv: vec2f) -> f32 { return _rzTextAt(params.${n}, uv); }\nfn rzTextAspect_${n}() -> f32 { return _rzTextAspect(params.${n}); }\nfn rzTextCount_${n}() -> f32 { return params.${n}__n; }\n` +
+            `fn rzTextCell_${n}(i: i32, uv: vec2f) -> f32 {\n  let n = params.${n}__n;\n  if (i < 0 || f32(i) >= n || uv.x < 0.0 || uv.x > 1.0) { return 0.0; }\n  return _rzTextAt(params.${n}, vec2f((f32(i) + uv.x) / n, uv.y));\n}\n` +
+            `fn rzTextCellAspect_${n}() -> f32 { return _rzTextAspect(params.${n}) / max(params.${n}__n, 1.0); }\n`
+          : `fn rzText_${n}(uv: vec2f) -> f32 { return _rzTextAt(params.${n}, uv); }\nfn rzTextAspect_${n}() -> f32 { return _rzTextAspect(params.${n}); }\nfn rzTextCount_${n}() -> f32 { return _rzTextCount(params.${n}); }\n`,
+      )
       .join("")
   )
 }

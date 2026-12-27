@@ -67,7 +67,7 @@ import {
 import { packHalf, type HdrImage } from "./hdr"
 import { evalIrradianceSH, projectIrradianceSH, gradientIrradianceSH } from "./ibl"
 import { LYRIC_ATLAS_MAX_H, LYRIC_ATLAS_MAX_W, LYRICS_FLOATS, lyricsApi, packLyrics, type LyricAtlasInput, type LyricLine, type LyricRect } from "./shaders/lyrics-api"
-import { effectTextFont, effectTextPx, effectTextWgsl, rasterEffectText, type EffectTextFont } from "./shaders/text-api"
+import { EFFECT_TEXT_CELL_MARK, effectTextFitted, effectTextFont, effectTextKey, effectTextPx, effectTextWgsl, rasterEffectText, type EffectTextFont } from "./shaders/text-api"
 import {
   sceneTargets as sceneTargetsFor,
   sceneColorFormats,
@@ -2048,6 +2048,8 @@ type EffectText = {
   font: EffectTextFont
   strings: Set<string>
   rects: Map<string, LyricRect>
+  /** How many cells each fitted row holds (`#font ... cells NAME`). */
+  counts: Map<string, number>
   texture: GPUTexture | null
   view: GPUTextureView | null
   shown: Map<string, string>
@@ -7104,6 +7106,12 @@ fn neutral(color: vec3f) -> vec3f {
         layout.set(p.name, { offset: offset / 4, comps: 4 })
         fields.push(`  ${p.name}: vec4f,`)
         cursor = offset + 16
+        // A dial set in fitted cells: how many the row holds, beside its rect.
+        if (effectTextFitted(d.font, p.name)) {
+          layout.set(`${p.name}__n`, { offset: cursor / 4, comps: 1 })
+          fields.push(`  ${p.name}__n: f32,`)
+          cursor += 4
+        }
         continue
       }
       const isVec = p.kind === "color" || p.kind === "vec3" || p.kind === "point"
@@ -7157,7 +7165,7 @@ fn neutral(color: vec3f) -> vec3f {
     const paramsWgsl = (binding: number, text = false) =>
       entries.length
         ? `struct EffectParams {\n${fields.join("\n")}\n}\n@group(0) @binding(${binding}) var<uniform> params: EffectParams;\n${boneWgsl}` +
-          effectTextWgsl(textNames, text, EFFECT_TEXT_BINDING, "_rzGridSamp", effectTextPx(d.font))
+          effectTextWgsl(textNames, text, EFFECT_TEXT_BINDING, "_rzGridSamp", effectTextPx(d.font), d.font?.cellsOf ?? [])
         : ""
     const paramsDecl = paramsWgsl(EFFECT_PARAMS_BINDING, true)
 
@@ -7396,8 +7404,9 @@ fn neutral(color: vec3f) -> vec3f {
         text: textNames.length
           ? {
               font: d.font,
-              strings: new Set(entries.flatMap(([, v]) => (typeof v === "string" && v ? [v] : []))),
+              strings: new Set(entries.flatMap(([n, v]) => (typeof v === "string" && v ? [effectTextKey(d.font, n, v)] : []))),
               rects: new Map(),
+              counts: new Map(),
               texture: null,
               view: null,
               shown: new Map(entries.flatMap(([n, v]) => (typeof v === "string" ? [[n, v] as [string, string]] : []))),
@@ -9462,7 +9471,7 @@ fn neutral(color: vec3f) -> vec3f {
     fx.paramTracks.set(name, { keys: track, bones, texts, last: null })
     // Every word a key can show goes into the picture now, so playing past a
     // key is a rect write and never a redraw.
-    if (fx.text && texts.some((t) => t && !fx.text!.strings.has(t))) this.layoutEffectText(fx)
+    if (fx.text && texts.some((t) => t && !fx.text!.strings.has(effectTextKey(fx.text!.font, name, t)))) this.layoutEffectText(fx)
     this.evaluateEffectParams()
     return true
   }
@@ -9563,7 +9572,7 @@ fn neutral(color: vec3f) -> vec3f {
     const t = fx.text
     if (!t) return false
     t.shown.set(name, words)
-    if (words && !t.strings.has(words)) {
+    if (words && !t.strings.has(effectTextKey(t.font, name, words))) {
       this.layoutEffectText(fx)
       return false
     }
@@ -9573,13 +9582,22 @@ fn neutral(color: vec3f) -> vec3f {
   private writeTextRect(fx: EffectInstance, name: string, words: string): boolean {
     const slot = fx.paramLayout.get(name)
     if (!slot || !fx.text) return false
-    const r = fx.text.rects.get(words) ?? [0, 0, 0, 0]
+    const key = effectTextKey(fx.text.font, name, words)
+    const r = fx.text.rects.get(key) ?? [0, 0, 0, 0]
     const d = fx.paramsData
     let moved = false
     for (let k = 0; k < 4; k++) {
       if (d[slot.offset + k] === r[k]) continue
       d[slot.offset + k] = r[k]
       moved = true
+    }
+    const count = fx.paramLayout.get(`${name}__n`)
+    if (count) {
+      const n = fx.text.counts.get(key) ?? 0
+      if (d[count.offset] !== n) {
+        d[count.offset] = n
+        moved = true
+      }
     }
     return moved
   }
@@ -9595,9 +9613,14 @@ fn neutral(color: vec3f) -> vec3f {
     if (!t || !this.device) return
     // What the dials show now and what their keys can show — rebuilt rather
     // than added to, so typing a name does not keep every half-typed word.
-    t.strings = new Set([...t.shown.values(), ...[...fx.paramTracks.values()].flatMap((k) => k.texts)].filter((w) => w.length > 0))
+    t.strings = new Set(
+      [...t.shown, ...[...fx.paramTracks].flatMap(([name, k]) => k.texts.map((w) => [name, w] as [string, string]))]
+        .filter(([, w]) => w.length > 0)
+        .map(([name, w]) => effectTextKey(t.font, name, w)),
+    )
     const sheet = rasterEffectText([...t.strings], t.font)
     t.rects = sheet?.rects ?? new Map()
+    t.counts = sheet?.counts ?? new Map()
     const w = sheet?.width ?? 1
     const h = sheet?.height ?? 1
     if (!t.texture || t.texture.width !== w || t.texture.height !== h) {
@@ -9625,9 +9648,10 @@ fn neutral(color: vec3f) -> vec3f {
     const fonts = typeof document !== "undefined" ? document.fonts : undefined
     if (!fontLoaded && fonts && t.font) {
       const css = effectTextFont(t.font, effectTextPx(t.font))
-      if (!fonts.check(css, [...t.strings].join(""))) {
+      const all = [...t.strings].join("").split(EFFECT_TEXT_CELL_MARK).join("")
+      if (!fonts.check(css, all)) {
         fonts
-          .load(css, [...t.strings].join(""))
+          .load(css, all)
           .then(() => {
             if (this.effects.includes(fx)) this.layoutEffectText(fx, true)
           })
