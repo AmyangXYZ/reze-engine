@@ -43,7 +43,8 @@ function rig(bones) {
 
 const pos = (model, bone) => {
   const p = model.getBoneWorldPosition(bone)
-  return [p.x, p.y, p.z].map((v) => Math.round(v * 1e3) / 1e3)
+  // + 0: a rounded -0.0001 is -0, which deepEqual tells from 0.
+  return [p.x, p.y, p.z].map((v) => Math.round(v * 1e3) / 1e3 + 0)
 }
 const aboutX = (a) => new Quat(Math.sin(a / 2), 0, 0, Math.cos(a / 2))
 

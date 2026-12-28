@@ -4,7 +4,7 @@ import { EFFECT_SUBJECT_VEC4S } from "./shaders/cast-layout"
 import { decodeDds, isDds } from "./dds-loader"
 import { Mat4, Quat, Vec3 } from "./math"
 import { decodePsd, isPsd } from "./psd-loader"
-import { Model, MATERIAL_MORPH_MULTIPLY, type AutoBlinkOptions, type EyeTrackingOptions, type HeadTrackingOptions, type Material, type Skeleton } from "./model"
+import { Model, MATERIAL_MORPH_MULTIPLY, type AutoBlinkOptions, type EyeTrackingOptions, type HeadTrackingOptions, type IkMode, type Material, type Skeleton } from "./model"
 import { MORPH_COMPUTE_WGSL } from "./shaders/passes/morph"
 import { CULL_COMPUTE_WGSL } from "./shaders/passes/cull"
 import { buildAnchorTable, anchorAliasWgsl, EMPTY_ANCHOR_TABLE, type AnchorTable } from "./shaders/anchor-table"
@@ -3658,6 +3658,7 @@ export class Engine {
 
   // IK and physics enabled at engine level (same for all models)
   private ikEnabled = true
+  private ikMode: IkMode = "auto"
   private physicsEnabled = true
   // World-wide, not per-model: MMD treats gravity and wind as properties of the
   // scene, and a model loaded later must arrive into the same air as the rest.
@@ -16827,6 +16828,17 @@ fn neutral(color: vec3f) -> vec3f {
     return this.ikEnabled
   }
 
+  /** Who decides which IK chains run, for every model — see IkMode. A model
+   *  added later takes it too. */
+  setIkMode(mode: IkMode): void {
+    this.ikMode = mode
+    for (const inst of this.modelInstances.values()) inst.model.setIkMode(mode)
+  }
+
+  getIkMode(): IkMode {
+    return this.ikMode
+  }
+
   /**
    * Run the solver, or stop it.
    *
@@ -18725,6 +18737,7 @@ fn neutral(color: vec3f) -> vec3f {
       skinMargin,
     }
     await this.setupMaterialsForInstance(inst)
+    model.setIkMode(this.ikMode)
     this.modelInstances.set(name, inst)
     this.cullListDirty = true
     this.bundlesDirty = true

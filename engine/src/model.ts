@@ -294,6 +294,19 @@ export interface IKSolver {
 }
 
 // IK chain info per bone (runtime state)
+/**
+ * Who decides which IK chains run.
+ *
+ * - `auto`: the motion. Its IK records, frame by frame; a motion with none
+ *   keeps every chain but the ones it poses bone by bone.
+ * - `on`: every chain, whatever the motion says.
+ * - `off`: none.
+ */
+export type IkMode = "auto" | "on" | "off"
+
+/** |w| of a turn under two degrees: a key at rest, for the IK reading. */
+const IK_REST_W = Math.cos((1 * Math.PI) / 180)
+
 export interface IKChainInfo {
   ikRotation: Quat // Accumulated IK rotation
   localRotation: Quat // Cached local rotation before IK
@@ -2964,20 +2977,84 @@ export class Model {
    * IK bones whose chains are switched OFF at the current frame.
    *
    * VMD carries this per chain and over time — a motion legitimately disables
-   * foot IK for a lift and restores it on landing — so it belongs to the clip,
-   * not to a global switch on the engine.
+   * foot IK for a lift and restores it on landing — so it belongs to the clip.
+   * `ikMode` is the host's say over it.
    */
   private ikDisabled = new Set<number>()
+
+  private ikMode: IkMode = "auto"
+
+  /** Who decides which IK chains run — see IkMode. */
+  setIkMode(mode: IkMode): void {
+    this.ikMode = mode
+  }
+
+  getIkMode(): IkMode {
+    return this.ikMode
+  }
+
+  /** The chains a clip without IK records poses by hand, per clip. Keyed by the
+   *  clip object: an edited clip is a new one and is read again. */
+  private keyedChains = new WeakMap<AnimationClip, number[]>()
+
+  /**
+   * The chains a motion poses bone by bone: the IK bones whose target the clip
+   * never moves while it turns the bones the solver would turn.
+   *
+   * A motion baked out of Blender keys 足 and ひざ directly and writes no IK
+   * records; left to the solver, the feet return to where 足ＩＫ rests and the
+   * baked legs are thrown away. A motion made in MMD moves 足ＩＫ, and the
+   * knees it registers under IK hold no turn of their own.
+   */
+  private chainsKeyedByHand(clip: AnimationClip): number[] {
+    const cached = this.keyedChains.get(clip)
+    if (cached) return cached
+    const bones = this.skeleton.bones
+    const moves = (name: string): boolean => {
+      const keys = clip.boneTracks.get(name)
+      if (!keys) return false
+      for (const k of keys) {
+        if (Math.abs(k.rotation.w) < IK_REST_W) return true
+        const t = k.translation
+        if (Math.abs(t.x) + Math.abs(t.y) + Math.abs(t.z) > 1e-3) return true
+      }
+      return false
+    }
+    const turns = (name: string): boolean => {
+      const keys = clip.boneTracks.get(name)
+      if (!keys) return false
+      for (const k of keys) if (Math.abs(k.rotation.w) < IK_REST_W) return true
+      return false
+    }
+    const out: number[] = []
+    for (const solver of this.runtimeSkeleton.ikSolvers ?? []) {
+      // The target is moved by its own keys or by an IK bone above it
+      // (つま先ＩＫ rides 足ＩＫ, 足ＩＫ rides 足IK親).
+      let targetMoves = false
+      for (let b = solver.ikBoneIndex, first = true; b >= 0; b = bones[b].parentIndex, first = false) {
+        if (!first && !/IK|ＩＫ/i.test(bones[b].name)) break
+        if (moves(bones[b].name)) {
+          targetMoves = true
+          break
+        }
+      }
+      if (targetMoves) continue
+      if (solver.links.some((l) => turns(bones[l.boneIndex].name))) out.push(solver.ikBoneIndex)
+    }
+    this.keyedChains.set(clip, out)
+    return out
+  }
 
   /** Step the IK state to `frame`. VMD IK keys are steps: a state holds until
    *  the next one changes it, so this is a lookup, not an interpolation. */
   private applyIkFromClip(clip: AnimationClip, frame: number): void {
     this.applyVisibilityFromClip(clip, frame)
+    if (this.ikDisabled.size > 0) this.ikDisabled.clear()
+    if (this.ikMode === "on") return
     if (!clip.ikTracks || clip.ikTracks.size === 0) {
-      if (this.ikDisabled.size > 0) this.ikDisabled.clear()
+      for (const index of this.chainsKeyedByHand(clip)) this.ikDisabled.add(index)
       return
     }
-    this.ikDisabled.clear()
     for (const [boneName, keys] of clip.ikTracks) {
       const index = this.runtimeSkeleton.nameIndex[boneName]
       if (index === undefined || index < 0 || keys.length === 0) continue
@@ -3404,6 +3481,7 @@ export class Model {
   }
 
   update(deltaTime: number, ikEnabled = true): boolean {
+    if (this.ikMode === "off") ikEnabled = false
     // Update tween time (in milliseconds)
     this.tweenTimeMs += deltaTime * 1000
 
