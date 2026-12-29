@@ -1085,7 +1085,7 @@ export class Mat4 {
       y = (m12 + m21) / s
       z = 0.25 * s
     }
-    const invLen = 1 / Math.hypot(x, y, z, w)
+    const invLen = 1 / Math.sqrt(x * x + y * y + z * z + w * w)
     out.x = x * invLen
     out.y = y * invLen
     out.z = z * invLen

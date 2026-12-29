@@ -21,126 +21,198 @@ const MAX_POINTS = 4
  *  still recognised as the same point rather than dropped and rebuilt. */
 const MATCH_DIST_SQ = 0.04 * 0.04
 
-interface Point {
-  /** Contact point in each body's local frame (lever arms are world-space and
-   *  rotate with the body, so they cannot be compared across substeps). */
-  lax: number; lay: number; laz: number
-  lbx: number; lby: number; lbz: number
-  normalImpulse: number
-  frictionImpulse1: number
-  frictionImpulse2: number
-  /** Substeps this point has survived — Bullet disables restitution past
-   *  m_restingContactRestitutionThreshold (2) so resting contacts stop bouncing. */
-  age: number
-  /** Marks points seen this substep; unseen ones are dropped. */
-  seen: boolean
-}
+import type { Contact } from "./contact"
 
+// One cached point is M_STRIDE doubles in `ManifoldCache.points`. Doubles, not
+// floats: the impulses are read back into the solver's rows as they were
+// stored.
+/** Contact point in each body's local frame (lever arms are world-space and
+ *  rotate with the body, so they cannot be compared across substeps). */
+const M_LA = 0 // 3
+const M_LB = 3 // 3
+export const M_NORMAL_IMPULSE = 6
+export const M_FRICTION_IMPULSE_1 = 7
+export const M_FRICTION_IMPULSE_2 = 8
+/** Substeps this point has survived — Bullet disables restitution past
+ *  m_restingContactRestitutionThreshold (2) so resting contacts stop bouncing. */
+export const M_AGE = 9
+const M_STRIDE = 10
+
+/** A pair's manifold is a slot: MAX_POINTS points side by side, the first
+ *  `counts[slot]` of them live. Slots are recycled as pairs come and go, so a
+ *  substep in steady state allocates nothing. */
 export class ManifoldCache {
-  private pairs = new Map<number, Point[]>()
-  private touched = new Set<number>()
+  /** Pair key → slot. */
+  private pairs = new Map<number, number>()
+  private capacity = 0
+  points = new Float64Array(0)
+  private counts = new Uint8Array(0)
+  /** Marks points seen this substep; unseen ones are dropped. */
+  private seen = new Uint8Array(0)
+  /** Marks slots stored into this substep; untouched pairs are dropped. */
+  private touched = new Uint8Array(0)
+  private keys = new Int32Array(0)
+  /** Slots in use, packed, and the free ones as a stack. */
+  private active = new Int32Array(0)
+  private activeCount = 0
+  private free = new Int32Array(0)
+  private freeCount = 0
 
   private static key(a: number, b: number): number {
     return a < b ? a * 65536 + b : b * 65536 + a
   }
 
-  /** Look up what this contact point converged to last substep. Returns null
-   *  when it is new. */
-  find(a: number, b: number, lax: number, lay: number, laz: number): Point | null {
-    const list = this.pairs.get(ManifoldCache.key(a, b))
-    if (list === undefined) return null
-    let best: Point | null = null
-    let bestD = MATCH_DIST_SQ
-    for (let i = 0; i < list.length; i++) {
-      const p = list[i]
-      const dx = p.lax - lax, dy = p.lay - lay, dz = p.laz - laz
+  private grow(): void {
+    const old = this.capacity
+    const cap = old === 0 ? 64 : old * 2
+    const points = new Float64Array(cap * MAX_POINTS * M_STRIDE)
+    points.set(this.points)
+    this.points = points
+    const counts = new Uint8Array(cap); counts.set(this.counts); this.counts = counts
+    const seen = new Uint8Array(cap * MAX_POINTS); seen.set(this.seen); this.seen = seen
+    const touched = new Uint8Array(cap); touched.set(this.touched); this.touched = touched
+    const keys = new Int32Array(cap); keys.set(this.keys); this.keys = keys
+    const active = new Int32Array(cap); active.set(this.active); this.active = active
+    const free = new Int32Array(cap)
+    // Every old slot is in use when this runs; the new ones go on the stack,
+    // lowest on top.
+    for (let s = cap - 1; s >= old; s--) free[this.freeCount++] = s
+    this.free = free
+    this.capacity = cap
+  }
+
+  /** Look up what this contact point (`local`, in body A's frame) converged to
+   *  last substep: its offset into `points`, or -1 when it is new. */
+  find(a: number, b: number, local: Float32Array): number {
+    const slot = this.pairs.get(ManifoldCache.key(a, b))
+    if (slot === undefined) return -1
+    const P = this.points
+    const lax = local[0], lay = local[1], laz = local[2]
+    const base = slot * MAX_POINTS * M_STRIDE
+    const n = this.counts[slot]
+    let best = -1
+    // `+`: a module constant arrives boxed, and a running minimum seeded with
+    // it would be boxed again at every improvement.
+    let bestD = +MATCH_DIST_SQ
+    for (let i = 0; i < n; i++) {
+      const o = base + i * M_STRIDE
+      const dx = P[o + M_LA] - lax, dy = P[o + M_LA + 1] - lay, dz = P[o + M_LA + 2] - laz
       const d = dx * dx + dy * dy + dz * dz
-      if (d < bestD) { bestD = d; best = p }
+      if (d < bestD) { bestD = d; best = o }
     }
     return best
   }
 
-  /** Record what this point converged to, for the next substep to start from. */
-  store(
-    a: number, b: number,
-    lax: number, lay: number, laz: number,
-    lbx: number, lby: number, lbz: number,
-    normalImpulse: number, frictionImpulse1: number, frictionImpulse2: number,
-    age: number,
-  ): void {
-    const k = ManifoldCache.key(a, b)
-    this.touched.add(k)
-    let list = this.pairs.get(k)
-    if (list === undefined) { list = []; this.pairs.set(k, list) }
+  /** Record what this contact's rows converged to, at its point in each body's
+   *  local frame, for the next substep to start from. */
+  store(c: Contact, la: Float32Array, lb: Float32Array): void {
+    const k = ManifoldCache.key(c.bodyA, c.bodyB)
+    let slot = this.pairs.get(k)
+    if (slot === undefined) {
+      if (this.freeCount === 0) this.grow()
+      slot = this.free[--this.freeCount]
+      this.pairs.set(k, slot)
+      this.keys[slot] = k
+      this.counts[slot] = 0
+      this.active[this.activeCount++] = slot
+    }
+    this.touched[slot] = 1
+    const P = this.points
+    const lax = la[0], lay = la[1], laz = la[2]
+    const base = slot * MAX_POINTS * M_STRIDE
+    const n = this.counts[slot]
     // Replace the nearest existing point, else append; past MAX_POINTS drop the
     // shallowest-held one so the manifold keeps the load-bearing corners.
     let best = -1
-    let bestD = MATCH_DIST_SQ
-    for (let i = 0; i < list.length; i++) {
-      const p = list[i]
-      const dx = p.lax - lax, dy = p.lay - lay, dz = p.laz - laz
+    let bestD = +MATCH_DIST_SQ
+    for (let i = 0; i < n; i++) {
+      const o = base + i * M_STRIDE
+      const dx = P[o + M_LA] - lax, dy = P[o + M_LA + 1] - lay, dz = P[o + M_LA + 2] - laz
       const d = dx * dx + dy * dy + dz * dz
       if (d < bestD) { bestD = d; best = i }
     }
     if (best < 0) {
-      if (list.length < MAX_POINTS) {
-        list.push({ lax, lay, laz, lbx, lby, lbz, normalImpulse, frictionImpulse1, frictionImpulse2, age, seen: true })
-        return
+      if (n < MAX_POINTS) {
+        best = n
+        this.counts[slot] = n + 1
+      } else {
+        // btPersistentManifold::sortCachedPoints — when a 5th point arrives, drop
+        // whichever of the 5 leaves the largest quadrilateral. Area is what keeps
+        // a resting box from pivoting; dropping the shallowest instead can leave
+        // four nearly-collinear points that pin position but not orientation.
+        best = worstAreaIndex(P, base, lax, lay, laz)
       }
-      // btPersistentManifold::sortCachedPoints — when a 5th point arrives, drop
-      // whichever of the 5 leaves the largest quadrilateral. Area is what keeps
-      // a resting box from pivoting; dropping the shallowest instead can leave
-      // four nearly-collinear points that pin position but not orientation.
-      best = worstAreaIndex(list, lax, lay, laz)
     }
-    const p = list[best]
-    p.lax = lax; p.lay = lay; p.laz = laz
-    p.lbx = lbx; p.lby = lby; p.lbz = lbz
-    p.normalImpulse = normalImpulse
-    p.frictionImpulse1 = frictionImpulse1
-    p.frictionImpulse2 = frictionImpulse2
-    p.age = age
-    p.seen = true
+    const o = base + best * M_STRIDE
+    P[o + M_LA] = lax; P[o + M_LA + 1] = lay; P[o + M_LA + 2] = laz
+    P[o + M_LB] = lb[0]; P[o + M_LB + 1] = lb[1]; P[o + M_LB + 2] = lb[2]
+    P[o + M_NORMAL_IMPULSE] = c.appliedNormalImpulse
+    P[o + M_FRICTION_IMPULSE_1] = c.appliedFrictionImpulse1
+    P[o + M_FRICTION_IMPULSE_2] = c.appliedFrictionImpulse2
+    P[o + M_AGE] = c.age
+    this.seen[slot * MAX_POINTS + best] = 1
   }
 
   /** Drop every point not re-seen this substep, and every pair left empty.
    *  Without this a separated pair keeps handing back a stale impulse. */
   endStep(): void {
-    for (const [k, list] of this.pairs) {
-      if (!this.touched.has(k)) { this.pairs.delete(k); continue }
+    const P = this.points
+    const seen = this.seen
+    const active = this.active
+    for (let ai = 0; ai < this.activeCount; ) {
+      const slot = active[ai]
       let w = 0
-      for (let i = 0; i < list.length; i++) {
-        const p = list[i]
-        if (!p.seen) continue
-        p.seen = false
-        list[w++] = p
+      if (this.touched[slot] === 1) {
+        this.touched[slot] = 0
+        const base = slot * MAX_POINTS * M_STRIDE
+        const s0 = slot * MAX_POINTS
+        const n = this.counts[slot]
+        for (let i = 0; i < n; i++) {
+          if (seen[s0 + i] === 0) continue
+          seen[s0 + i] = 0
+          if (w !== i) {
+            const src = base + i * M_STRIDE, dst = base + w * M_STRIDE
+            for (let f = 0; f < M_STRIDE; f++) P[dst + f] = P[src + f]
+          }
+          w++
+        }
+        this.counts[slot] = w
       }
-      list.length = w
-      if (w === 0) this.pairs.delete(k)
+      if (w === 0) {
+        this.pairs.delete(this.keys[slot])
+        this.free[this.freeCount++] = slot
+        active[ai] = active[--this.activeCount]
+        continue
+      }
+      ai++
     }
-    this.touched.clear()
   }
 
   clear(): void {
+    if (this.activeCount === 0) return
     this.pairs.clear()
-    this.touched.clear()
+    this.seen.fill(0)
+    this.touched.fill(0)
+    this.activeCount = 0
+    this.freeCount = 0
+    for (let s = this.capacity - 1; s >= 0; s--) this.free[this.freeCount++] = s
   }
 }
 
 
-/** Which of the 4 cached points to replace so the surviving quad keeps the most
- *  area once the new point joins it. */
-function worstAreaIndex(list: Point[], nx: number, ny: number, nz: number): number {
+/** Which of the 4 cached points (at `base` in `P`) to replace so the surviving
+ *  quad keeps the most area once the new point joins it. */
+function worstAreaIndex(P: Float64Array, base: number, nx: number, ny: number, nz: number): number {
   let bestIdx = 0
   let bestArea = -1
-  for (let drop = 0; drop < list.length; drop++) {
-    // The quad is: the new point plus the three survivors.
-    const pts: number[][] = [[nx, ny, nz]]
-    for (let i = 0; i < list.length; i++) if (i !== drop) pts.push([list[i].lax, list[i].lay, list[i].laz])
-    if (pts.length < 4) continue
+  for (let drop = 0; drop < MAX_POINTS; drop++) {
+    // The quad is: the new point plus the three survivors, in order.
+    const s0 = base + (drop === 0 ? 1 : 0) * M_STRIDE
+    const s1 = base + (drop <= 1 ? 2 : 1) * M_STRIDE
+    const s2 = base + (drop === 3 ? 2 : 3) * M_STRIDE
     // |d0 × d1| over the diagonals — Bullet's area proxy.
-    const d0x = pts[0][0] - pts[2][0], d0y = pts[0][1] - pts[2][1], d0z = pts[0][2] - pts[2][2]
-    const d1x = pts[1][0] - pts[3][0], d1y = pts[1][1] - pts[3][1], d1z = pts[1][2] - pts[3][2]
+    const d0x = nx - P[s1 + M_LA], d0y = ny - P[s1 + M_LA + 1], d0z = nz - P[s1 + M_LA + 2]
+    const d1x = P[s0 + M_LA] - P[s2 + M_LA], d1y = P[s0 + M_LA + 1] - P[s2 + M_LA + 1], d1z = P[s0 + M_LA + 2] - P[s2 + M_LA + 2]
     const cx = d0y * d1z - d0z * d1y
     const cy = d0z * d1x - d0x * d1z
     const cz = d0x * d1y - d0y * d1x

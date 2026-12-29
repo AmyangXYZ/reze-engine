@@ -199,33 +199,6 @@ function detectSphereSphere(store: RigidBodyStore, a: number, b: number, pool: C
   combineMaterials(store, a, b, c)
 }
 
-// --- Sphere–capsule helper -------------------------------------------------
-// Returns closest point on capsule's line segment (centered at cBody, axis=R·ŷ,
-// half-height halfH) to the sphere center sx,sy,sz. Out is (cx,cy,cz).
-function closestPointOnCapsuleSegment(
-  cx: number,
-  cy: number,
-  cz: number,
-  ax: number,
-  ay: number,
-  az: number,
-  halfH: number,
-  sx: number,
-  sy: number,
-  sz: number,
-  out: Float32Array,
-): void {
-  const dx = sx - cx,
-    dy = sy - cy,
-    dz = sz - cz
-  let t = dx * ax + dy * ay + dz * az
-  if (t > halfH) t = halfH
-  else if (t < -halfH) t = -halfH
-  out[0] = cx + ax * t
-  out[1] = cy + ay * t
-  out[2] = cz + az * t
-}
-
 const _capPoint = new Float32Array(3)
 const _capPointB = new Float32Array(3)
 
@@ -258,11 +231,18 @@ function detectSphereCapsule(store: RigidBodyStore, a: number, b: number, pool: 
   const halfH = sz[bi + 1] * 0.5
   const axis = _capPoint
   capsuleAxis(store, b, axis)
-  const closest = _capPointB
-  closestPointOnCapsuleSegment(cx, cy, cz, axis[0], axis[1], axis[2], halfH, sx, sy, sz_, closest)
-  const dx = closest[0] - sx
-  const dy = closest[1] - sy
-  const dz = closest[2] - sz_
+  // Closest point on the capsule's segment (centre c, axis R·ŷ, half-height
+  // halfH) to the sphere centre.
+  const ax = axis[0], ay = axis[1], az = axis[2]
+  let t = (sx - cx) * ax + (sy - cy) * ay + (sz_ - cz) * az
+  if (t > halfH) t = halfH
+  else if (t < -halfH) t = -halfH
+  const closestX = Math.fround(cx + ax * t)
+  const closestY = Math.fround(cy + ay * t)
+  const closestZ = Math.fround(cz + az * t)
+  const dx = closestX - sx
+  const dy = closestY - sy
+  const dz = closestZ - sz_
   const sumR = rA + rB
   const sumExt = sumR + CONTACT_MARGIN
   const d2 = dx * dx + dy * dy + dz * dz
@@ -291,33 +271,27 @@ function detectSphereCapsule(store: RigidBodyStore, a: number, b: number, pool: 
   c.rAy = ny * rA
   c.rAz = nz * rA
   // Contact point on B's surface: closest_on_segment − n * rB, lever from B's CG.
-  c.rBx = closest[0] - nx * rB - cx
-  c.rBy = closest[1] - ny * rB - cy
-  c.rBz = closest[2] - nz * rB - cz
+  c.rBx = closestX - nx * rB - cx
+  c.rBy = closestY - ny * rB - cy
+  c.rBz = closestZ - nz * rB - cz
   combineMaterials(store, a, b, c)
 }
 
 // --- Capsule–capsule -------------------------------------------------------
 const _cpA = new Float32Array(3)
 const _cpB = new Float32Array(3)
+// Two segments as p1, q1, p2, q2, and a free point on the first. Float64: the
+// endpoints are computed in doubles and read back unrounded.
+const _seg = new Float64Array(12)
+const _segPt = new Float64Array(3)
 
-// Closest pair on two segments. Adapted from Real-Time Collision Detection §5.1.9.
-function closestPointsTwoSegments(
-  p1x: number,
-  p1y: number,
-  p1z: number,
-  q1x: number,
-  q1y: number,
-  q1z: number,
-  p2x: number,
-  p2y: number,
-  p2z: number,
-  q2x: number,
-  q2y: number,
-  q2z: number,
-  outA: Float32Array,
-  outB: Float32Array,
-): void {
+// Closest pair on two segments (`seg` = p1, q1, p2, q2). Adapted from
+// Real-Time Collision Detection §5.1.9.
+function closestPointsTwoSegments(seg: Float64Array, outA: Float32Array, outB: Float32Array): void {
+  const p1x = seg[0], p1y = seg[1], p1z = seg[2]
+  const q1x = seg[3], q1y = seg[4], q1z = seg[5]
+  const p2x = seg[6], p2y = seg[7], p2z = seg[8]
+  const q2x = seg[9], q2y = seg[10], q2z = seg[11]
   const d1x = q1x - p1x,
     d1y = q1y - p1y,
     d1z = q1z - p1z
@@ -376,20 +350,12 @@ function clamp01(x: number): number {
   return x < 0 ? 0 : x > 1 ? 1 : x
 }
 
-// Closest point on segment p1→q1 to a free point (sx,sy,sz). Out gets the
-// projected point clamped to the segment.
-function closestPointOnSegment(
-  p1x: number,
-  p1y: number,
-  p1z: number,
-  q1x: number,
-  q1y: number,
-  q1z: number,
-  sx: number,
-  sy: number,
-  sz: number,
-  out: Float32Array,
-): void {
+// Closest point on the segment p→q held at `seg[o..o+5]` to the free point
+// `pt`. Out gets the projected point clamped to the segment.
+function closestPointOnSegment(seg: Float64Array, o: number, pt: Float64Array, out: Float32Array): void {
+  const p1x = seg[o], p1y = seg[o + 1], p1z = seg[o + 2]
+  const q1x = seg[o + 3], q1y = seg[o + 4], q1z = seg[o + 5]
+  const sx = pt[0], sy = pt[1], sz = pt[2]
   const dx = q1x - p1x,
     dy = q1y - p1y,
     dz = q1z - p1z
@@ -412,23 +378,25 @@ function emitCapsuleContact(
   a: number,
   b: number,
   pool: ContactPool,
-  pAx: number,
-  pAy: number,
-  pAz: number,
-  pBx: number,
-  pBy: number,
-  pBz: number,
-  rA: number,
-  rB: number,
-  sumR: number,
-  sumExt: number,
-  cAx: number,
-  cAy: number,
-  cAz: number,
-  cBx: number,
-  cBy: number,
-  cBz: number,
+  pA: Float64Array,
+  pB: Float32Array,
 ): void {
+  const pos = store.positions,
+    sz = store.size
+  const ai = a * 3,
+    bi = b * 3
+  const cAx = pos[ai + 0],
+    cAy = pos[ai + 1],
+    cAz = pos[ai + 2]
+  const cBx = pos[bi + 0],
+    cBy = pos[bi + 1],
+    cBz = pos[bi + 2]
+  const rA = sz[ai + 0]
+  const rB = sz[bi + 0]
+  const sumR = rA + rB
+  const sumExt = sumR + CONTACT_MARGIN
+  const pAx = pA[0], pAy = pA[1], pAz = pA[2]
+  const pBx = pB[0], pBy = pB[1], pBz = pB[2]
   const dx = pBx - pAx,
     dy = pBy - pAy,
     dz = pBz - pAz
@@ -472,10 +440,8 @@ function detectCapsuleCapsule(store: RigidBodyStore, a: number, b: number, pool:
   const cBx = pos[bi + 0],
     cBy = pos[bi + 1],
     cBz = pos[bi + 2]
-  const rA = sz[ai + 0],
-    hA = sz[ai + 1] * 0.5
-  const rB = sz[bi + 0],
-    hB = sz[bi + 1] * 0.5
+  const hA = sz[ai + 1] * 0.5
+  const hB = sz[bi + 1] * 0.5
   const aAx = _capPoint
   const aBx = _capPointB
   capsuleAxis(store, a, aAx)
@@ -493,92 +459,38 @@ function detectCapsuleCapsule(store: RigidBodyStore, a: number, b: number, pool:
     q2y = cBy + aBx[1] * hB,
     q2z = cBz + aBx[2] * hB
 
-  const sumR = rA + rB
-  const sumExt = sumR + CONTACT_MARGIN
+  const seg = _seg
+  seg[0] = p1x; seg[1] = p1y; seg[2] = p1z
+  seg[3] = q1x; seg[4] = q1y; seg[5] = q1z
+  seg[6] = p2x; seg[7] = p2y; seg[8] = p2z
+  seg[9] = q2x; seg[10] = q2y; seg[11] = q2z
 
   // Primary contact: closest-pair on the two segments.
-  closestPointsTwoSegments(p1x, p1y, p1z, q1x, q1y, q1z, p2x, p2y, p2z, q2x, q2y, q2z, _cpA, _cpB)
-  emitCapsuleContact(
-    store,
-    a,
-    b,
-    pool,
-    _cpA[0],
-    _cpA[1],
-    _cpA[2],
-    _cpB[0],
-    _cpB[1],
-    _cpB[2],
-    rA,
-    rB,
-    sumR,
-    sumExt,
-    cAx,
-    cAy,
-    cAz,
-    cBx,
-    cBy,
-    cBz,
-  )
+  const pA = _segPt
+  closestPointsTwoSegments(seg, _cpA, _cpB)
+  pA[0] = _cpA[0]; pA[1] = _cpA[1]; pA[2] = _cpA[2]
+  emitCapsuleContact(store, a, b, pool, pA, _cpB)
 
   // For nearly-parallel axes the closest-pair algorithm is degenerate
   // (denom = a·e − b² ≈ 0) and returns one arbitrary point. Sampling A's
   // endpoints adds two contacts that pin both rotation and length-wise push.
   const cosA = Math.abs(aAx[0] * aBx[0] + aAx[1] * aBx[1] + aAx[2] * aBx[2])
   if (cosA > 0.9) {
-    closestPointOnSegment(p2x, p2y, p2z, q2x, q2y, q2z, p1x, p1y, p1z, _cpB)
-    emitCapsuleContact(
-      store,
-      a,
-      b,
-      pool,
-      p1x,
-      p1y,
-      p1z,
-      _cpB[0],
-      _cpB[1],
-      _cpB[2],
-      rA,
-      rB,
-      sumR,
-      sumExt,
-      cAx,
-      cAy,
-      cAz,
-      cBx,
-      cBy,
-      cBz,
-    )
-    closestPointOnSegment(p2x, p2y, p2z, q2x, q2y, q2z, q1x, q1y, q1z, _cpB)
-    emitCapsuleContact(
-      store,
-      a,
-      b,
-      pool,
-      q1x,
-      q1y,
-      q1z,
-      _cpB[0],
-      _cpB[1],
-      _cpB[2],
-      rA,
-      rB,
-      sumR,
-      sumExt,
-      cAx,
-      cAy,
-      cAz,
-      cBx,
-      cBy,
-      cBz,
-    )
+    pA[0] = p1x; pA[1] = p1y; pA[2] = p1z
+    closestPointOnSegment(seg, 6, pA, _cpB)
+    emitCapsuleContact(store, a, b, pool, pA, _cpB)
+    pA[0] = q1x; pA[1] = q1y; pA[2] = q1z
+    closestPointOnSegment(seg, 6, pA, _cpB)
+    emitCapsuleContact(store, a, b, pool, pA, _cpB)
   }
 }
 
 // --- Sphere–box (sphere = a, box = b) --------------------------------------
-const _localPt = new Float32Array(3)
-
-// 3×3 row-major rotation matrix for body i (xx = 2·qx·qx etc.).
+// 3×3 row-major rotation matrix for body i (xx = 2·qx·qx etc.). A detector
+// loads a body once and reads the nine entries into locals: world → local is
+// Rᵀ·(p − bodyPos), local → world is R·v. Float32, so a product taken from
+// these entries is rounded with Math.fround wherever it used to pass through
+// a Float32Array.
 const _rot = new Float32Array(9)
 function loadBodyRot(store: RigidBodyStore, i: number): void {
   const i4 = i * 4
@@ -609,41 +521,6 @@ function loadBodyRot(store: RigidBodyStore, i: number): void {
   _rot[8] = 1 - (xx + yy)
 }
 
-// Transform world point into body i's local frame: v_local = R^T · (p − bodyPos).
-function worldToBodyLocal(
-  store: RigidBodyStore,
-  i: number,
-  px: number,
-  py: number,
-  pz: number,
-  out: Float32Array,
-): void {
-  const i3 = i * 3
-  const dx = px - store.positions[i3 + 0]
-  const dy = py - store.positions[i3 + 1]
-  const dz = pz - store.positions[i3 + 2]
-  loadBodyRot(store, i)
-  // R^T · v = (col k of R) · v.
-  out[0] = _rot[0] * dx + _rot[3] * dy + _rot[6] * dz
-  out[1] = _rot[1] * dx + _rot[4] * dy + _rot[7] * dz
-  out[2] = _rot[2] * dx + _rot[5] * dy + _rot[8] * dz
-}
-
-// Rotate a body-local direction into world space: v_world = R · v_local.
-function bodyLocalToWorldDir(
-  store: RigidBodyStore,
-  i: number,
-  lx: number,
-  ly: number,
-  lz: number,
-  out: Float32Array,
-): void {
-  loadBodyRot(store, i)
-  out[0] = _rot[0] * lx + _rot[1] * ly + _rot[2] * lz
-  out[1] = _rot[3] * lx + _rot[4] * ly + _rot[5] * lz
-  out[2] = _rot[6] * lx + _rot[7] * ly + _rot[8] * lz
-}
-
 function detectSphereBox(store: RigidBodyStore, a: number, b: number, pool: ContactPool): void {
   const ai = a * 3,
     bi = b * 3
@@ -655,11 +532,18 @@ function detectSphereBox(store: RigidBodyStore, a: number, b: number, pool: Cont
   const hy = store.size[bi + 1]
   const hz = store.size[bi + 2]
 
+  loadBodyRot(store, b)
+  const r0 = _rot[0], r1 = _rot[1], r2 = _rot[2]
+  const r3 = _rot[3], r4 = _rot[4], r5 = _rot[5]
+  const r6 = _rot[6], r7 = _rot[7], r8 = _rot[8]
+
   // Sphere center in box-local frame.
-  worldToBodyLocal(store, b, sx, sy, sz_, _localPt)
-  const lx = _localPt[0],
-    ly = _localPt[1],
-    lz = _localPt[2]
+  const ox = sx - store.positions[bi + 0]
+  const oy = sy - store.positions[bi + 1]
+  const oz = sz_ - store.positions[bi + 2]
+  const lx = Math.fround(r0 * ox + r3 * oy + r6 * oz),
+    ly = Math.fround(r1 * ox + r4 * oy + r7 * oz),
+    lz = Math.fround(r2 * ox + r5 * oy + r8 * oz)
 
   // Closest point on box (clamp to half-extents).
   let qx = lx,
@@ -724,18 +608,15 @@ function detectSphereBox(store: RigidBodyStore, a: number, b: number, pool: Cont
   // Rotate local normal back to world. Convention: normal points A→B, but we
   // computed n = (lx − qx) which goes "from box surface toward sphere center"
   // (= B → A). Flip sign.
-  const out = _capPoint
-  bodyLocalToWorldDir(store, b, -nLocalX, -nLocalY, -nLocalZ, out)
-  const nx = out[0],
-    ny = out[1],
-    nz = out[2]
+  const mx = -nLocalX, my = -nLocalY, mz = -nLocalZ
+  const nx = Math.fround(r0 * mx + r1 * my + r2 * mz),
+    ny = Math.fround(r3 * mx + r4 * my + r5 * mz),
+    nz = Math.fround(r6 * mx + r7 * my + r8 * mz)
 
   // Box's contact point in world: rotate (qx,qy,qz) and translate by box pos.
-  const bp = _capPointB
-  bodyLocalToWorldDir(store, b, qx, qy, qz, bp)
-  const bpx = bp[0] + store.positions[bi + 0]
-  const bpy = bp[1] + store.positions[bi + 1]
-  const bpz = bp[2] + store.positions[bi + 2]
+  const bpx = Math.fround(r0 * qx + r1 * qy + r2 * qz) + store.positions[bi + 0]
+  const bpy = Math.fround(r3 * qx + r4 * qy + r5 * qz) + store.positions[bi + 1]
+  const bpz = Math.fround(r6 * qx + r7 * qy + r8 * qz) + store.positions[bi + 2]
 
   const c = pool.acquire()
   c.bodyA = a
@@ -787,15 +668,23 @@ function detectCapsuleBox(store: RigidBodyStore, a: number, b: number, pool: Con
     p2wy = cy + ax[1] * hA,
     p2wz = cz + ax[2] * hA
 
+  loadBodyRot(store, b)
+  const r0 = _rot[0], r1 = _rot[1], r2 = _rot[2]
+  const r3 = _rot[3], r4 = _rot[4], r5 = _rot[5]
+  const r6 = _rot[6], r7 = _rot[7], r8 = _rot[8]
+  const bx = pos[bi + 0],
+    by = pos[bi + 1],
+    bz = pos[bi + 2]
+
   // Endpoints in box-local space.
-  worldToBodyLocal(store, b, p1wx, p1wy, p1wz, _localPt)
-  const p1lx = _localPt[0],
-    p1ly = _localPt[1],
-    p1lz = _localPt[2]
-  worldToBodyLocal(store, b, p2wx, p2wy, p2wz, _localPt)
-  const p2lx = _localPt[0],
-    p2ly = _localPt[1],
-    p2lz = _localPt[2]
+  const o1x = p1wx - bx, o1y = p1wy - by, o1z = p1wz - bz
+  const p1lx = Math.fround(r0 * o1x + r3 * o1y + r6 * o1z),
+    p1ly = Math.fround(r1 * o1x + r4 * o1y + r7 * o1z),
+    p1lz = Math.fround(r2 * o1x + r5 * o1y + r8 * o1z)
+  const o2x = p2wx - bx, o2y = p2wy - by, o2z = p2wz - bz
+  const p2lx = Math.fround(r0 * o2x + r3 * o2y + r6 * o2z),
+    p2ly = Math.fround(r1 * o2x + r4 * o2y + r7 * o2z),
+    p2lz = Math.fround(r2 * o2x + r5 * o2y + r8 * o2z)
 
   const hx = sz[bi + 0],
     hy = sz[bi + 1],
@@ -861,15 +750,15 @@ function detectCapsuleBox(store: RigidBodyStore, a: number, b: number, pool: Con
     bestRBZ = 0
   let found = false
 
-  const samples = [t, 0, 1]
-  for (const s of samples) {
+  for (let k = 0; k < 3; k++) {
+    const s = k === 0 ? t : k === 1 ? 0 : 1
     const sx = p1wx + (p2wx - p1wx) * s
     const sy = p1wy + (p2wy - p1wy) * s
     const sz_ = p1wz + (p2wz - p1wz) * s
-    worldToBodyLocal(store, b, sx, sy, sz_, _localPt)
-    const lx = _localPt[0],
-      ly = _localPt[1],
-      lz = _localPt[2]
+    const ox = sx - bx, oy = sy - by, oz = sz_ - bz
+    const lx = Math.fround(r0 * ox + r3 * oy + r6 * oz),
+      ly = Math.fround(r1 * ox + r4 * oy + r7 * oz),
+      lz = Math.fround(r2 * ox + r5 * oy + r8 * oz)
     let qx = lx,
       qy = ly,
       qz = lz
@@ -922,16 +811,13 @@ function detectCapsuleBox(store: RigidBodyStore, a: number, b: number, pool: Con
     if (depth <= bestDepth) continue
     bestDepth = depth
     found = true
-    const dirOut = _localPt
-    bodyLocalToWorldDir(store, b, -nLocalX, -nLocalY, -nLocalZ, dirOut)
-    bestNX = dirOut[0]
-    bestNY = dirOut[1]
-    bestNZ = dirOut[2]
-    const bpOut = _localPt
-    bodyLocalToWorldDir(store, b, qx, qy, qz, bpOut)
-    const bpx = bpOut[0] + pos[bi + 0]
-    const bpy = bpOut[1] + pos[bi + 1]
-    const bpz = bpOut[2] + pos[bi + 2]
+    const mx = -nLocalX, my = -nLocalY, mz = -nLocalZ
+    bestNX = Math.fround(r0 * mx + r1 * my + r2 * mz)
+    bestNY = Math.fround(r3 * mx + r4 * my + r5 * mz)
+    bestNZ = Math.fround(r6 * mx + r7 * my + r8 * mz)
+    const bpx = Math.fround(r0 * qx + r1 * qy + r2 * qz) + pos[bi + 0]
+    const bpy = Math.fround(r3 * qx + r4 * qy + r5 * qz) + pos[bi + 1]
+    const bpz = Math.fround(r6 * qx + r7 * qy + r8 * qz) + pos[bi + 2]
     bestRAX = sx + bestNX * rA - cx
     bestRAY = sy + bestNY * rA - cy
     bestRAZ = sz_ + bestNZ * rA - cz
@@ -981,7 +867,9 @@ const _bbAxis = new Float32Array(3) // best separating axis, A's frame
 const _bbClip = new Float32Array(24) // clip buffer: up to 8 points
 const _bbClip2 = new Float32Array(24)
 const _bbDepth = new Float32Array(8)
-const _bbTmp = new Float32Array(3)
+// One contact point in A's frame plus its depth, as emitBoxContact reads it.
+// Float64: the edge case hands over unrounded doubles.
+const _bbPt = new Float64Array(4)
 // A's axes in A's own frame are the identity; kept as a constant so the
 // reference/incident selection can treat both boxes through one code path
 // without allocating a basis per call.
@@ -989,6 +877,7 @@ const _bbIdent = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1])
 const _bbRefH = new Float32Array(3)
 const _bbIncH = new Float32Array(3)
 const _bbPA = new Float32Array(3)
+// Both boxes' half extents, read by the manifold builders.
 const _bbHA = new Float32Array(3)
 const _bbHB = new Float32Array(3)
 
@@ -1008,11 +897,8 @@ function detectBoxBox(store: RigidBodyStore, a: number, b: number, pool: Contact
   // B's centre, in A's frame. The body index here is A, not B — transforming
   // B's own centre by B's own transform yields the origin every time, which
   // makes every SAT distance zero and every pair maximally overlapping.
-  worldToBodyLocal(store, a, store.positions[bi + 0], store.positions[bi + 1], store.positions[bi + 2], _bbC)
-  const cx = _bbC[0], cy = _bbC[1], cz = _bbC[2]
-
-  // B's three axes, in A's frame: RAᵀ · RB. loadBodyRot writes one body at a
-  // time, so read B's columns out before loading A over the top of them.
+  // loadBodyRot writes one body at a time, so read B's columns out before
+  // loading A over the top of them.
   loadBodyRot(store, b)
   const b00 = _rot[0], b01 = _rot[1], b02 = _rot[2]
   const b10 = _rot[3], b11 = _rot[4], b12 = _rot[5]
@@ -1021,6 +907,17 @@ function detectBoxBox(store: RigidBodyStore, a: number, b: number, pool: Contact
   const a00 = _rot[0], a01 = _rot[1], a02 = _rot[2]
   const a10 = _rot[3], a11 = _rot[4], a12 = _rot[5]
   const a20 = _rot[6], a21 = _rot[7], a22 = _rot[8]
+  const ox = store.positions[bi + 0] - store.positions[ai + 0]
+  const oy = store.positions[bi + 1] - store.positions[ai + 1]
+  const oz = store.positions[bi + 2] - store.positions[ai + 2]
+  _bbC[0] = a00 * ox + a10 * oy + a20 * oz
+  _bbC[1] = a01 * ox + a11 * oy + a21 * oz
+  _bbC[2] = a02 * ox + a12 * oy + a22 * oz
+  const cx = _bbC[0], cy = _bbC[1], cz = _bbC[2]
+  _bbHA[0] = hAx; _bbHA[1] = hAy; _bbHA[2] = hAz
+  _bbHB[0] = hBx; _bbHB[1] = hBy; _bbHB[2] = hBz
+
+  // B's three axes, in A's frame: RAᵀ · RB.
   // Column j of RB is B's axis j in world; RAᵀ · that is it in A's frame.
   for (let j = 0; j < 3; j++) {
     const wx = j === 0 ? b00 : j === 1 ? b01 : b02
@@ -1037,12 +934,28 @@ function detectBoxBox(store: RigidBodyStore, a: number, b: number, pool: Contact
   let bestAxis = -1 // 0-2 = A's faces, 3-5 = B's faces, 6-14 = edge crosses
   let bestNx = 0, bestNy = 0, bestNz = 0
 
-  // `scale` lets the edge axes be judged slightly harder — see EDGE_AXIS_BIAS.
-  const test = (nx: number, ny: number, nz: number, id: number, scale: number): boolean => {
+  // Axes 0-2 are A's faces, 3-5 B's, 6-14 the edge crosses A_i × B_j. The
+  // edge axes are judged slightly harder — see EDGE_AXIS_BIAS.
+  for (let id = 0; id < 15; id++) {
+    let nx: number, ny: number, nz: number
+    let scale = 1
+    if (id < 3) {
+      nx = id === 0 ? 1 : 0; ny = id === 1 ? 1 : 0; nz = id === 2 ? 1 : 0
+    } else if (id < 6) {
+      const j3 = (id - 3) * 3
+      nx = _bbBax[j3 + 0]; ny = _bbBax[j3 + 1]; nz = _bbBax[j3 + 2]
+    } else {
+      const i = ((id - 6) / 3) | 0
+      const j3 = ((id - 6) % 3) * 3
+      const axi = i === 0 ? 1 : 0, ayi = i === 1 ? 1 : 0, azi = i === 2 ? 1 : 0
+      const bx = _bbBax[j3 + 0], by = _bbBax[j3 + 1], bz = _bbBax[j3 + 2]
+      nx = ayi * bz - azi * by; ny = azi * bx - axi * bz; nz = axi * by - ayi * bx
+      scale = EDGE_AXIS_BIAS
+    }
     const len2 = nx * nx + ny * ny + nz * nz
     // Degenerate cross product: the two edges are parallel, so this axis adds
     // nothing that the face axes have not already covered.
-    if (len2 < 1e-12) return true
+    if (len2 < 1e-12) continue
     const inv = 1 / Math.sqrt(len2)
     const ux = nx * inv, uy = ny * inv, uz = nz * inv
     const projA = hAx * Math.abs(ux) + hAy * Math.abs(uy) + hAz * Math.abs(uz)
@@ -1054,26 +967,11 @@ function detectBoxBox(store: RigidBodyStore, a: number, b: number, pool: Contact
     const overlap = projA + projB - dist
     // A gap wider than the speculative band: no contact, and no need to test
     // the rest — one separating axis is proof.
-    if (overlap < -CONTACT_MARGIN) return false
+    if (overlap < -CONTACT_MARGIN) return
     if (overlap * scale < bestOverlap) {
       bestOverlap = overlap * scale
       bestAxis = id
       bestNx = ux; bestNy = uy; bestNz = uz
-    }
-    return true
-  }
-
-  if (!test(1, 0, 0, 0, 1)) return
-  if (!test(0, 1, 0, 1, 1)) return
-  if (!test(0, 0, 1, 2, 1)) return
-  for (let j = 0; j < 3; j++) {
-    if (!test(_bbBax[j * 3 + 0], _bbBax[j * 3 + 1], _bbBax[j * 3 + 2], 3 + j, 1)) return
-  }
-  for (let i = 0; i < 3; i++) {
-    const axi = i === 0 ? 1 : 0, ayi = i === 1 ? 1 : 0, azi = i === 2 ? 1 : 0
-    for (let j = 0; j < 3; j++) {
-      const bx = _bbBax[j * 3 + 0], by = _bbBax[j * 3 + 1], bz = _bbBax[j * 3 + 2]
-      if (!test(ayi * bz - azi * by, azi * bx - axi * bz, axi * by - ayi * bx, 6 + i * 3 + j, EDGE_AXIS_BIAS)) return
     }
   }
   if (bestAxis < 0) return
@@ -1085,36 +983,36 @@ function detectBoxBox(store: RigidBodyStore, a: number, b: number, pool: Contact
   _bbAxis[0] = bestNx; _bbAxis[1] = bestNy; _bbAxis[2] = bestNz
 
   if (bestAxis >= 6) {
-    emitBoxEdgeContact(store, a, b, bestOverlap / EDGE_AXIS_BIAS, (bestAxis - 6) / 3 | 0, (bestAxis - 6) % 3,
-      hAx, hAy, hAz, hBx, hBy, hBz, cx, cy, cz, pool)
+    _bbPt[3] = bestOverlap / EDGE_AXIS_BIAS
+    emitBoxEdgeContact(store, a, b, (bestAxis - 6) / 3 | 0, (bestAxis - 6) % 3, pool)
     return
   }
-  emitBoxFaceManifold(store, a, b, bestAxis, hAx, hAy, hAz, hBx, hBy, hBz, cx, cy, cz, pool)
+  emitBoxFaceManifold(store, a, b, bestAxis, pool)
 }
 
-// Write one contact from a point given in A's LOCAL frame, with the manifold's
-// shared world normal. Both lever arms come from the same world point: the
-// clipped point sits on the incident face, within CONTACT_MARGIN of the
-// reference face, so splitting them would be false precision.
-function emitBoxContact(
-  store: RigidBodyStore,
-  a: number,
-  b: number,
-  lx: number, ly: number, lz: number,
-  depth: number,
-  pool: ContactPool,
-): void {
+// Write one contact from the point in `_bbPt` (A's LOCAL frame, then its
+// depth), with the manifold's shared world normal. Both lever arms come from
+// the same world point: the clipped point sits on the incident face, within
+// CONTACT_MARGIN of the reference face, so splitting them would be false
+// precision.
+function emitBoxContact(store: RigidBodyStore, a: number, b: number, pool: ContactPool): void {
   const ai = a * 3, bi = b * 3
-  bodyLocalToWorldDir(store, a, lx, ly, lz, _bbTmp)
-  const wx = _bbTmp[0] + store.positions[ai + 0]
-  const wy = _bbTmp[1] + store.positions[ai + 1]
-  const wz = _bbTmp[2] + store.positions[ai + 2]
-  bodyLocalToWorldDir(store, a, _bbAxis[0], _bbAxis[1], _bbAxis[2], _bbTmp)
+  const lx = _bbPt[0], ly = _bbPt[1], lz = _bbPt[2]
+  loadBodyRot(store, a)
+  const r0 = _rot[0], r1 = _rot[1], r2 = _rot[2]
+  const r3 = _rot[3], r4 = _rot[4], r5 = _rot[5]
+  const r6 = _rot[6], r7 = _rot[7], r8 = _rot[8]
+  const wx = Math.fround(r0 * lx + r1 * ly + r2 * lz) + store.positions[ai + 0]
+  const wy = Math.fround(r3 * lx + r4 * ly + r5 * lz) + store.positions[ai + 1]
+  const wz = Math.fround(r6 * lx + r7 * ly + r8 * lz) + store.positions[ai + 2]
+  const ux = _bbAxis[0], uy = _bbAxis[1], uz = _bbAxis[2]
   const c = pool.acquire()
   c.bodyA = a
   c.bodyB = b
-  c.nx = _bbTmp[0]; c.ny = _bbTmp[1]; c.nz = _bbTmp[2]
-  c.depth = depth
+  c.nx = Math.fround(r0 * ux + r1 * uy + r2 * uz)
+  c.ny = Math.fround(r3 * ux + r4 * uy + r5 * uz)
+  c.nz = Math.fround(r6 * ux + r7 * uy + r8 * uz)
+  c.depth = _bbPt[3]
   c.rAx = wx - store.positions[ai + 0]
   c.rAy = wy - store.positions[ai + 1]
   c.rAz = wz - store.positions[ai + 2]
@@ -1168,11 +1066,11 @@ function emitBoxFaceManifold(
   store: RigidBodyStore,
   a: number, b: number,
   bestAxis: number,
-  hAx: number, hAy: number, hAz: number,
-  hBx: number, hBy: number, hBz: number,
-  cx: number, cy: number, cz: number,
   pool: ContactPool,
 ): void {
+  const hAx = _bbHA[0], hAy = _bbHA[1], hAz = _bbHA[2]
+  const hBx = _bbHB[0], hBy = _bbHB[1], hBz = _bbHB[2]
+  const cx = _bbC[0], cy = _bbC[1], cz = _bbC[2]
   const refIsA = bestAxis < 3
   const refAxisIdx = refIsA ? bestAxis : bestAxis - 3
   // Reference basis, half extents and centre — all in A's frame. When A is the
@@ -1268,26 +1166,23 @@ function emitBoxFaceManifold(
     kept = 4
   }
   for (let i = 0; i < kept; i++) {
-    emitBoxContact(store, a, b, src[i * 3], src[i * 3 + 1], src[i * 3 + 2], _bbDepth[i], pool)
+    _bbPt[0] = src[i * 3]; _bbPt[1] = src[i * 3 + 1]; _bbPt[2] = src[i * 3 + 2]
+    _bbPt[3] = _bbDepth[i]
+    emitBoxContact(store, a, b, pool)
   }
 }
 
 // Edge-vs-edge: one point, at the midpoint of the closest approach between the
 // two supporting edges. Single-point is correct here — two crossed edges touch
-// at a point, unlike two faces.
+// at a point, unlike two faces. The depth is already in `_bbPt[3]`.
 function emitBoxEdgeContact(
   store: RigidBodyStore,
   a: number, b: number,
-  depth: number,
   i: number, j: number,
-  hAx: number, hAy: number, hAz: number,
-  hBx: number, hBy: number, hBz: number,
-  cx: number, cy: number, cz: number,
   pool: ContactPool,
 ): void {
   const hA = _bbHA, hB = _bbHB
-  hA[0] = hAx; hA[1] = hAy; hA[2] = hAz
-  hB[0] = hBx; hB[1] = hBy; hB[2] = hBz
+  const cx = _bbC[0], cy = _bbC[1], cz = _bbC[2]
   const nx = _bbAxis[0], ny = _bbAxis[1], nz = _bbAxis[2]
 
   // A's supporting edge: offset along the two axes that are NOT the edge
@@ -1311,16 +1206,16 @@ function emitBoxEdgeContact(
   }
   const dBx = _bbBax[j * 3], dBy = _bbBax[j * 3 + 1], dBz = _bbBax[j * 3 + 2]
 
-  closestPointsTwoSegments(
-    pA[0] - dAx * hA[i], pA[1] - dAy * hA[i], pA[2] - dAz * hA[i],
-    pA[0] + dAx * hA[i], pA[1] + dAy * hA[i], pA[2] + dAz * hA[i],
-    pBx - dBx * hB[j], pBy - dBy * hB[j], pBz - dBz * hB[j],
-    pBx + dBx * hB[j], pBy + dBy * hB[j], pBz + dBz * hB[j],
-    _cpA, _cpB,
-  )
-  emitBoxContact(store, a, b,
-    (_cpA[0] + _cpB[0]) * 0.5, (_cpA[1] + _cpB[1]) * 0.5, (_cpA[2] + _cpB[2]) * 0.5,
-    depth, pool)
+  const seg = _seg
+  seg[0] = pA[0] - dAx * hA[i]; seg[1] = pA[1] - dAy * hA[i]; seg[2] = pA[2] - dAz * hA[i]
+  seg[3] = pA[0] + dAx * hA[i]; seg[4] = pA[1] + dAy * hA[i]; seg[5] = pA[2] + dAz * hA[i]
+  seg[6] = pBx - dBx * hB[j]; seg[7] = pBy - dBy * hB[j]; seg[8] = pBz - dBz * hB[j]
+  seg[9] = pBx + dBx * hB[j]; seg[10] = pBy + dBy * hB[j]; seg[11] = pBz + dBz * hB[j]
+  closestPointsTwoSegments(seg, _cpA, _cpB)
+  _bbPt[0] = (_cpA[0] + _cpB[0]) * 0.5
+  _bbPt[1] = (_cpA[1] + _cpB[1]) * 0.5
+  _bbPt[2] = (_cpA[2] + _cpB[2]) * 0.5
+  emitBoxContact(store, a, b, pool)
 }
 
 // Dispatch a pair to the matching narrowphase. Caller has already done
@@ -1410,13 +1305,14 @@ function flipOneNormal(c: Contact): void {
 const BLOCK_SHIFT = 3
 const BLOCK = 1 << BLOCK_SHIFT
 let _blockBox = new Float32Array(0)
-let _segPairs: Uint16Array | null = null
-let _segs = new Int32Array(0)
+const _segsByPairs = new WeakMap<Uint16Array, Int32Array>()
 
 // The pair list cut where the first body or the second body's block changes:
-// (start, end, block) per stretch, offsets into the list. Built once per list.
+// (start, end, block) per stretch, offsets into the list. Built once per list;
+// every model in a scene has its own.
 function pairSegments(pairs: Uint16Array): Int32Array {
-  if (_segPairs === pairs) return _segs
+  const known = _segsByPairs.get(pairs)
+  if (known !== undefined) return known
   const out: number[] = []
   const len = pairs.length
   for (let p = 0; p < len; ) {
@@ -1427,9 +1323,9 @@ function pairSegments(pairs: Uint16Array): Int32Array {
     while (p < len && pairs[p] === i && pairs[p + 1] >> BLOCK_SHIFT === blk)
     out.push(start, p, blk)
   }
-  _segPairs = pairs
-  _segs = new Int32Array(out)
-  return _segs
+  const segs = new Int32Array(out)
+  _segsByPairs.set(pairs, segs)
+  return segs
 }
 
 export function findContacts(store: RigidBodyStore, pool: ContactPool): void {
@@ -1517,31 +1413,36 @@ export function findContacts(store: RigidBodyStore, pool: ContactPool): void {
   }
 }
 
+// One floor contact at the world point in `_floorPt`, whose height is its
+// (negated) depth.
+const _floorPt = new Float64Array(3)
+function emitFloorContact(store: RigidBodyStore, a: number, g: number, pool: ContactPool): void {
+  const ai = a * 3
+  const pos = store.positions
+  const px = _floorPt[0], py = _floorPt[1], pz = _floorPt[2]
+  const c = pool.acquire()
+  c.bodyA = a
+  c.bodyB = g
+  c.nx = 0
+  c.ny = -1
+  c.nz = 0
+  c.depth = -py
+  c.rAx = px - pos[ai + 0]
+  c.rAy = py - pos[ai + 1]
+  c.rAz = pz - pos[ai + 2]
+  c.rBx = px - pos[g * 3 + 0]
+  c.rBy = py - pos[g * 3 + 1]
+  c.rBz = pz - pos[g * 3 + 2]
+  combineMaterials(store, a, g, c)
+}
+
 // The floor's top face is the model-space plane y = 0; its body (`g`) exists so
 // contact rows have a static B side. Normal convention matches the detectors:
 // A→B, so pointing DOWN into the floor; depth > 0 = penetrating.
 function detectFloor(store: RigidBodyStore, a: number, g: number, pool: ContactPool): void {
   const ai = a * 3
   const pos = store.positions
-  const gx = pos[g * 3 + 0]
-  const gy = pos[g * 3 + 1]
-  const gz = pos[g * 3 + 2]
-  const emit = (px: number, py: number, pz: number, depth: number) => {
-    const c = pool.acquire()
-    c.bodyA = a
-    c.bodyB = g
-    c.nx = 0
-    c.ny = -1
-    c.nz = 0
-    c.depth = depth
-    c.rAx = px - pos[ai + 0]
-    c.rAy = py - pos[ai + 1]
-    c.rAz = pz - pos[ai + 2]
-    c.rBx = px - gx
-    c.rBy = py - gy
-    c.rBz = pz - gz
-    combineMaterials(store, a, g, c)
-  }
+  const pt = _floorPt
   const cx = pos[ai + 0]
   const cy = pos[ai + 1]
   const cz = pos[ai + 2]
@@ -1549,7 +1450,10 @@ function detectFloor(store: RigidBodyStore, a: number, g: number, pool: ContactP
     case RigidbodyShape.Sphere: {
       const r = store.size[ai + 0]
       const low = cy - r
-      if (low <= CONTACT_MARGIN) emit(cx, low, cz, -low)
+      if (low <= CONTACT_MARGIN) {
+        pt[0] = cx; pt[1] = low; pt[2] = cz
+        emitFloorContact(store, a, g, pool)
+      }
       break
     }
     case RigidbodyShape.Capsule: {
@@ -1557,12 +1461,16 @@ function detectFloor(store: RigidBodyStore, a: number, g: number, pool: ContactP
       const h = store.size[ai + 1] * 0.5
       const ax = _capPoint
       capsuleAxis(store, a, ax)
-      for (const sgn of [-1, 1]) {
+      for (let k = 0; k < 2; k++) {
+        const sgn = k === 0 ? -1 : 1
         const ex = cx + ax[0] * h * sgn
         const ey = cy + ax[1] * h * sgn
         const ez = cz + ax[2] * h * sgn
         const low = ey - r
-        if (low <= CONTACT_MARGIN) emit(ex, low, ez, -low)
+        if (low <= CONTACT_MARGIN) {
+          pt[0] = ex; pt[1] = low; pt[2] = ez
+          emitFloorContact(store, a, g, pool)
+        }
       }
       break
     }
@@ -1570,14 +1478,21 @@ function detectFloor(store: RigidBodyStore, a: number, g: number, pool: ContactP
       const hx = store.size[ai + 0]
       const hy = store.size[ai + 1]
       const hz = store.size[ai + 2]
-      const out = _capPointB
+      loadBodyRot(store, a)
+      const r0 = _rot[0], r1 = _rot[1], r2 = _rot[2]
+      const r3 = _rot[3], r4 = _rot[4], r5 = _rot[5]
+      const r6 = _rot[6], r7 = _rot[7], r8 = _rot[8]
       for (let k = 0; k < 8; k++) {
         const lx = k & 1 ? hx : -hx
         const ly = k & 2 ? hy : -hy
         const lz = k & 4 ? hz : -hz
-        bodyLocalToWorldDir(store, a, lx, ly, lz, out)
-        const wy = cy + out[1]
-        if (wy <= CONTACT_MARGIN) emit(cx + out[0], wy, cz + out[2], -wy)
+        const wy = cy + Math.fround(r3 * lx + r4 * ly + r5 * lz)
+        if (wy <= CONTACT_MARGIN) {
+          pt[0] = cx + Math.fround(r0 * lx + r1 * ly + r2 * lz)
+          pt[1] = wy
+          pt[2] = cz + Math.fround(r6 * lx + r7 * ly + r8 * lz)
+          emitFloorContact(store, a, g, pool)
+        }
       }
       break
     }

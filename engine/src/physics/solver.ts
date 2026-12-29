@@ -16,7 +16,7 @@ import type { RigidBodyStore } from "./body"
 import type { SixDofSpringConstraint } from "./constraint"
 import { STOP_ERP } from "./constraint"
 import type { Contact, ContactPool } from "./contact"
-import type { ManifoldCache } from "./manifold"
+import { M_AGE, M_FRICTION_IMPULSE_1, M_FRICTION_IMPULSE_2, M_NORMAL_IMPULSE, type ManifoldCache } from "./manifold"
 
 const BOUNCE_THRESHOLD = 2.0
 
@@ -137,19 +137,27 @@ const INFO_ERP = 0.2
 // its own stop and then be fought by the limit row. That fight is a candidate
 // explanation for the period-2 joint chatter seen on bodies carrying NO
 // contacts at all (qh_15_5: accumulated joint impulse alternating 8.4 / 14.7).
-function getMotorFactor(pos: number, lowLim: number, uppLim: number, vel: number, timeFact: number): number {
-  if (lowLim > uppLim) return 1
-  if (lowLim === uppLim) return 0
-  const deltaMax = vel / timeFact
-  if (deltaMax < 0) {
-    if (pos >= lowLim && pos < lowLim - deltaMax) return (lowLim - pos) / deltaMax
-    return pos < lowLim ? 0 : 1
+//
+// Arguments and result travel in `_motor` — pos, lowLim, uppLim, vel, timeFact
+// in, the factor out in slot 0 — so no double is passed or returned by value.
+const _motor = new Float64Array(5)
+function getMotorFactor(): void {
+  const m = _motor
+  const pos = m[0], lowLim = m[1], uppLim = m[2], vel = m[3], timeFact = m[4]
+  let f = 0
+  if (lowLim > uppLim) f = 1
+  else if (lowLim === uppLim) f = 0
+  else {
+    const deltaMax = vel / timeFact
+    if (deltaMax < 0) {
+      if (pos >= lowLim && pos < lowLim - deltaMax) f = (lowLim - pos) / deltaMax
+      else f = pos < lowLim ? 0 : 1
+    } else if (deltaMax > 0) {
+      if (pos <= uppLim && pos > uppLim - deltaMax) f = (uppLim - pos) / deltaMax
+      else f = pos > uppLim ? 0 : 1
+    }
   }
-  if (deltaMax > 0) {
-    if (pos <= uppLim && pos > uppLim - deltaMax) return (uppLim - pos) / deltaMax
-    return pos > uppLim ? 0 : 1
-  }
-  return 0
+  m[0] = f
 }
 
 // ERP scale for loop-closing constraints (see buildConstraints: joints that
@@ -170,6 +178,9 @@ const _TB = new Float32Array(16)
 const _bodyMatA = new Float32Array(16)
 const _bodyMatB = new Float32Array(16)
 const _angDiffScratch = new Float32Array(3)
+// The euler-clamped target angles. They are limits or angles read from
+// Float32Arrays, so holding them in one loses nothing.
+const _angTargetScratch = new Float32Array(3)
 const _quatScratchA = new Float32Array(4)
 const _quatScratchB = new Float32Array(4)
 
@@ -199,7 +210,25 @@ export function solveConstraints(
     const N = store.count
     if (_bodyRot.length < N * 16) _bodyRot = new Float32Array(N * 16)
     const q = store.orientations
-    for (let i = 0; i < N; i++) Mat4.fromQuatInto(q[i * 4], q[i * 4 + 1], q[i * 4 + 2], q[i * 4 + 3], _bodyRot, i * 16)
+    const R = _bodyRot
+    for (let i = 0; i < N; i++) {
+      // Mat4.fromQuatInto's rotation block, the nine entries a joint reads.
+      const x = q[i * 4], y = q[i * 4 + 1], z = q[i * 4 + 2], w = q[i * 4 + 3]
+      const x2 = x + x, y2 = y + y, z2 = z + z
+      const xx = x * x2, xy = x * y2, xz = x * z2
+      const yy = y * y2, yz = y * z2, zz = z * z2
+      const wx = w * x2, wy = w * y2, wz = w * z2
+      const o = i * 16
+      R[o + 0] = 1 - (yy + zz)
+      R[o + 1] = xy + wz
+      R[o + 2] = xz - wy
+      R[o + 4] = xy - wz
+      R[o + 5] = 1 - (xx + zz)
+      R[o + 6] = yz + wx
+      R[o + 8] = xz + wy
+      R[o + 9] = yz - wx
+      R[o + 10] = 1 - (xx + yy)
+    }
   }
   for (let c = 0; c < constraints.length; c++) {
     setupConstraint(constraints[c], c, cache, store, dt, invDt, iterations)
@@ -529,8 +558,8 @@ function setupConstraint(
     const curr = i === 0 ? linDiff0 : i === 1 ? linDiff1 : linDiff2
     // active: 1 = bilateral equality (locked axis — a joint, always on),
     //         2 = unilateral stop (ranged axis in violation).
-    let target = 0
     let active = 0
+    F[tgt + i] = 0
     if (lo <= hi) {
       let err = 0
       if (curr < lo) err = curr - lo
@@ -538,12 +567,15 @@ function setupConstraint(
       if (lo === hi) active = 1
       else if (err !== 0) active = 2
       if (err !== 0) {
-        target = -err * STOP_ERP * erpScale * invDt
-        if (target > MAX_LINEAR_CORRECTION_VEL) target = MAX_LINEAR_CORRECTION_VEL
-        else if (target < -MAX_LINEAR_CORRECTION_VEL) target = -MAX_LINEAR_CORRECTION_VEL
+        // The clamp is three stores, here and at the angular limits below: a
+        // variable that is either the computed double or the integer bound
+        // gets boxed where the two meet.
+        const target = -err * STOP_ERP * erpScale * invDt
+        if (target > MAX_LINEAR_CORRECTION_VEL) F[tgt + i] = MAX_LINEAR_CORRECTION_VEL
+        else if (target < -MAX_LINEAR_CORRECTION_VEL) F[tgt + i] = -MAX_LINEAR_CORRECTION_VEL
+        else F[tgt + i] = target
       }
     }
-    F[tgt + i] = target
     I[act + i] = denom > 0 ? active : 0
     F[base + LIN_LIMIT_IMP + i] = 0
     // A spring on a locked axis is redundant — the bilateral limit row
@@ -562,8 +594,9 @@ function setupConstraint(
       const target = -velFactor * force
       // getMotorFactor's `vel` is Bullet's tag_vel: −targetVelocity for a
       // linear axis, which in our sign convention is the target itself.
-      const motFact = getMotorFactor(curr, lo, hi, target, invDt * INFO_ERP)
-      F[base + LIN_SPR_TGT + i] = motFact * target
+      _motor[0] = curr; _motor[1] = lo; _motor[2] = hi; _motor[3] = target; _motor[4] = invDt * INFO_ERP
+      getMotorFactor()
+      F[base + LIN_SPR_TGT + i] = _motor[0] * target
       F[base + LIN_SPR_MAX + i] = Math.abs(force) * dt
       F[base + LIN_SPR_IMP + i] = 0
       I[ib + I_LIN_SPR_ACT + i] = 1
@@ -587,17 +620,17 @@ function setupConstraint(
   let yx = a2y * b0z - a2z * b0y
   let yy = a2z * b0x - a2x * b0z
   let yz = a2x * b0y - a2y * b0x
-  let l = Math.hypot(yx, yy, yz)
+  let l = Math.sqrt(yx * yx + yy * yy + yz * yz)
   if (l > 1e-8) { const inv = 1/l; yx*=inv; yy*=inv; yz*=inv }
   let xx = yy * a2z - yz * a2y
   let xy = yz * a2x - yx * a2z
   let xz = yx * a2y - yy * a2x
-  l = Math.hypot(xx, xy, xz)
+  l = Math.sqrt(xx * xx + xy * xy + xz * xz)
   if (l > 1e-8) { const inv = 1/l; xx*=inv; xy*=inv; xz*=inv }
   let zx = b0y * yz - b0z * yy
   let zy = b0z * yx - b0x * yz
   let zz = b0x * yy - b0y * yx
-  l = Math.hypot(zx, zy, zz)
+  l = Math.sqrt(zx * zx + zy * zy + zz * zz)
   if (l > 1e-8) { const inv = 1/l; zx*=inv; zy*=inv; zz*=inv }
 
   const angAxes = base + ANG_AXES
@@ -643,8 +676,10 @@ function setupConstraint(
       const velFactor = SPRING_VEL_FACTOR
       const target = -velFactor * force
       // tag_vel for a rotational axis is Bullet's targetVelocity, i.e. −ours.
-      const motFact = getMotorFactor(_angDiffScratch[i], con.angularMin[i], con.angularMax[i], -target, invDt * INFO_ERP)
-      F[angTgt + i] = motFact * target
+      _motor[0] = _angDiffScratch[i]; _motor[1] = con.angularMin[i]; _motor[2] = con.angularMax[i]
+      _motor[3] = -target; _motor[4] = invDt * INFO_ERP
+      getMotorFactor()
+      F[angTgt + i] = _motor[0] * target
       F[base + ANG_SPR_MAX + i] = Math.abs(force) * dt
       I[angAct + i] = 1
     } else {
@@ -687,10 +722,10 @@ function setupConstraint(
           I[ib + I_ANG_PA_ACT + i] = 0
           continue
         }
-        let target = err * STOP_ERP * erpScale * invDt
-        if (target > MAX_ANGULAR_CORRECTION_VEL) target = MAX_ANGULAR_CORRECTION_VEL
-        else if (target < -MAX_ANGULAR_CORRECTION_VEL) target = -MAX_ANGULAR_CORRECTION_VEL
-        F[base + ANG_PA_TGT + i] = target
+        const target = err * STOP_ERP * erpScale * invDt
+        if (target > MAX_ANGULAR_CORRECTION_VEL) F[base + ANG_PA_TGT + i] = MAX_ANGULAR_CORRECTION_VEL
+        else if (target < -MAX_ANGULAR_CORRECTION_VEL) F[base + ANG_PA_TGT + i] = -MAX_ANGULAR_CORRECTION_VEL
+        else F[base + ANG_PA_TGT + i] = target
         I[ib + I_ANG_PA_ACT + i] = con.angularMin[i] === con.angularMax[i] ? 1 : 2
       }
     } else if (maxErr > 0) {
@@ -703,8 +738,9 @@ function setupConstraint(
       // The decomposition above satisfies R_rel^T = Rx(x)·Ry(y)·Rz(z), so
       // u = qx·qy·qz is conj(q_rel) and the error rotation (current →
       // clamped target, expressed in TA's frame) is q_E = conj(u_t) ⊗ u.
-      eulerXYZQuatInto(ex, ey, ez, _quatScratchA)
-      eulerXYZQuatInto(tx, ty, tz, _quatScratchB)
+      _angTargetScratch[0] = tx; _angTargetScratch[1] = ty; _angTargetScratch[2] = tz
+      eulerXYZQuatInto(_angDiffScratch, _quatScratchA)
+      eulerXYZQuatInto(_angTargetScratch, _quatScratchB)
       const ux = _quatScratchA[0], uy = _quatScratchA[1], uz = _quatScratchA[2], uw = _quatScratchA[3]
       const vx = _quatScratchB[0], vy = _quatScratchB[1], vz = _quatScratchB[2], vw = _quatScratchB[3]
       // q_E = conj(v) ⊗ u
@@ -733,9 +769,9 @@ function setupConstraint(
         F[gWB + 2] = W[b9 + 6] * F[lim + 0] + W[b9 + 7] * F[lim + 1] + W[b9 + 8] * F[lim + 2]
         const gDenom = F[lim + 0] * (F[gWA + 0] + F[gWB + 0]) + F[lim + 1] * (F[gWA + 1] + F[gWB + 1]) + F[lim + 2] * (F[gWA + 2] + F[gWB + 2])
         D[db + 0] = gDenom > 0 ? 1 / gDenom : 0
-        let target = angle * STOP_ERP * erpScale * invDt
-        if (target > MAX_ANGULAR_CORRECTION_VEL) target = MAX_ANGULAR_CORRECTION_VEL
-        D[db + 1] = target
+        const target = angle * STOP_ERP * erpScale * invDt
+        if (target > MAX_ANGULAR_CORRECTION_VEL) D[db + 1] = MAX_ANGULAR_CORRECTION_VEL
+        else D[db + 1] = target
         I[ib + I_ANG_LIM_ACT] = bilateral ? 1 : 2
       }
     }
@@ -1291,8 +1327,9 @@ function buildBodyMat(store: RigidBodyStore, i: number, out: Float32Array): void
   )
 }
 
-// Quaternion of qx(x) ⊗ qy(y) ⊗ qz(z) (three.js 'XYZ' order).
-function eulerXYZQuatInto(x: number, y: number, z: number, out: Float32Array): void {
+// Quaternion of qx(x) ⊗ qy(y) ⊗ qz(z) (three.js 'XYZ' order), angles in `e`.
+function eulerXYZQuatInto(e: Float32Array, out: Float32Array): void {
+  const x = e[0], y = e[1], z = e[2]
   const sx = Math.sin(x * 0.5), cx = Math.cos(x * 0.5)
   const sy = Math.sin(y * 0.5), cy = Math.cos(y * 0.5)
   const sz = Math.sin(z * 0.5), cz = Math.cos(z * 0.5)
@@ -1356,34 +1393,50 @@ function warmStartContact(
   const imB = invMass[c.bodyB]
   if (imA === 0 && imB === 0) return
   worldToLocal(store, c.bodyA, c.rAx, c.rAy, c.rAz, _mfA)
-  const prev = manifolds.find(c.bodyA, c.bodyB, _mfA[0], _mfA[1], _mfA[2])
-  if (prev === null) {
+  const prev = manifolds.find(c.bodyA, c.bodyB, _mfA)
+  if (prev < 0) {
     c.age = 0
     return
   }
-  c.age = prev.age + 1
-  const n = prev.normalImpulse * WARMSTARTING_FACTOR
-  const f1 = prev.frictionImpulse1 * WARMSTARTING_FACTOR
-  const f2 = prev.frictionImpulse2 * WARMSTARTING_FACTOR
+  const P = manifolds.points
+  c.age = P[prev + M_AGE] + 1
+  const n = P[prev + M_NORMAL_IMPULSE] * WARMSTARTING_FACTOR
+  const f1 = P[prev + M_FRICTION_IMPULSE_1] * WARMSTARTING_FACTOR
+  const f2 = P[prev + M_FRICTION_IMPULSE_2] * WARMSTARTING_FACTOR
   c.appliedNormalImpulse = n
   c.appliedFrictionImpulse1 = f1
   c.appliedFrictionImpulse2 = f2
-  applyContactImpulse(c, lv, av, imA, imB, c.nx, c.ny, c.nz, c.cAxN, c.cAyN, c.cAzN, c.cBxN, c.cByN, c.cBzN, n)
-  if (c.jacInvT1 > 0)
-    applyContactImpulse(c, lv, av, imA, imB, c.t1x, c.t1y, c.t1z, c.cAxT1, c.cAyT1, c.cAzT1, c.cBxT1, c.cByT1, c.cBzT1, f1)
-  if (c.jacInvT2 > 0)
-    applyContactImpulse(c, lv, av, imA, imB, c.t2x, c.t2y, c.t2z, c.cAxT2, c.cAyT2, c.cAzT2, c.cBxT2, c.cByT2, c.cBzT2, f2)
+  applySeededImpulse(c, lv, av, invMass, 0)
+  if (c.jacInvT1 > 0) applySeededImpulse(c, lv, av, invMass, 1)
+  if (c.jacInvT2 > 0) applySeededImpulse(c, lv, av, invMass, 2)
 }
 
-function applyContactImpulse(
-  c: Contact, lv: Float32Array, av: Float32Array,
-  imA: number, imB: number,
-  dx: number, dy: number, dz: number,
-  cAx: number, cAy: number, cAz: number,
-  cBx: number, cBy: number, cBz: number,
-  j: number,
-): void {
+// Apply a row's seeded accumulated impulse: row 0 the normal, 1 and 2 the
+// friction tangents.
+function applySeededImpulse(c: Contact, lv: Float32Array, av: Float32Array, invMass: Float32Array, row: number): void {
+  let j: number
+  let dx: number, dy: number, dz: number
+  let cAx: number, cAy: number, cAz: number
+  let cBx: number, cBy: number, cBz: number
+  if (row === 0) {
+    j = c.appliedNormalImpulse
+    dx = c.nx; dy = c.ny; dz = c.nz
+    cAx = c.cAxN; cAy = c.cAyN; cAz = c.cAzN
+    cBx = c.cBxN; cBy = c.cByN; cBz = c.cBzN
+  } else if (row === 1) {
+    j = c.appliedFrictionImpulse1
+    dx = c.t1x; dy = c.t1y; dz = c.t1z
+    cAx = c.cAxT1; cAy = c.cAyT1; cAz = c.cAzT1
+    cBx = c.cBxT1; cBy = c.cByT1; cBz = c.cBzT1
+  } else {
+    j = c.appliedFrictionImpulse2
+    dx = c.t2x; dy = c.t2y; dz = c.t2z
+    cAx = c.cAxT2; cAy = c.cAyT2; cAz = c.cAzT2
+    cBx = c.cBxT2; cBy = c.cByT2; cBz = c.cBzT2
+  }
   if (j === 0) return
+  const imA = invMass[c.bodyA]
+  const imB = invMass[c.bodyB]
   const ai = c.bodyA * 3, bi = c.bodyB * 3
   if (imA > 0) {
     lv[ai + 0] -= j * imA * dx; lv[ai + 1] -= j * imA * dy; lv[ai + 2] -= j * imA * dz
@@ -1405,13 +1458,7 @@ export function saveContactImpulses(
     const c = contacts.get(ci)
     worldToLocal(store, c.bodyA, c.rAx, c.rAy, c.rAz, _mfA)
     worldToLocal(store, c.bodyB, c.rBx, c.rBy, c.rBz, _mfB)
-    manifolds.store(
-      c.bodyA, c.bodyB,
-      _mfA[0], _mfA[1], _mfA[2],
-      _mfB[0], _mfB[1], _mfB[2],
-      c.appliedNormalImpulse, c.appliedFrictionImpulse1, c.appliedFrictionImpulse2,
-      c.age,
-    )
+    manifolds.store(c, _mfA, _mfB)
   }
   manifolds.endStep()
 }
