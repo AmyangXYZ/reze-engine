@@ -370,6 +370,10 @@ export function compileGraph(graph: ShaderGraph, opts: CompileOptions = {}): Com
 
   const lines: string[] = []
   let nodeTakesLight = false
+  // The highlight lobes the graph's Lits read (RZ_LOBE_* in nodes.ts): a
+  // literal fresnel of 0 is URP's alone, of 1 Principled's alone.
+  let lobeUrp = false
+  let lobePrincipled = false
   for (const id of order) {
     const node = nodes.get(id)!
     const s = spec(node)
@@ -377,6 +381,10 @@ export function compileGraph(graph: ShaderGraph, opts: CompileOptions = {}): Com
     if (s.contextOutputs) continue
     const args: Record<string, Resolved> = {}
     for (const [socket, input] of Object.entries(s.inputs)) args[socket] = resolveInput(node, socket, input.type)
+    if (node.type === "lit") {
+      if (args.fresnel?.literal !== 1) lobeUrp = true
+      if (args.fresnel?.literal !== 0) lobePrincipled = true
+    }
     lines.push(`  let ${varName(id)} = ${emitExpr(node, args)}; // @node:${id}`)
   }
 
@@ -388,6 +396,10 @@ export function compileGraph(graph: ShaderGraph, opts: CompileOptions = {}): Com
   // A graph takes light when its body reads any: the four shading nodes all
   // pass `sun, amb`, and a hand-written node reaching for the lamps names them.
   const takesLight = nodeTakesLight || /\bsun\b|\bamb\b|rzLight|rzLamp/.test(fsBody)
-  const wgsl = assembleModule(opts.renderClass ?? "auto", opts.alphaMode ?? "opaque", fsBody, usesStyle.current, !!opacity, opts.blend ?? "over", takesLight)
+  // The glint node walks the lamps for URP's lobe on its own.
+  if (/rz_glossy_direct|rzLampsSpecular/.test(fsBody)) lobeUrp = true
+  let wgsl = assembleModule(opts.renderClass ?? "auto", opts.alphaMode ?? "opaque", fsBody, usesStyle.current, !!opacity, opts.blend ?? "over", takesLight)
+  if (!lobeUrp) wgsl = wgsl.replace("/*RZ_LOBE_URP*/true", "false")
+  if (!lobePrincipled) wgsl = wgsl.replace("/*RZ_LOBE_PRINCIPLED*/true", "false")
   return { ok: true, wgsl, fsBody, slotMap, diagnostics, prunedNodes }
 }

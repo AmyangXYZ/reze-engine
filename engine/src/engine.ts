@@ -2490,6 +2490,9 @@ export class Engine {
   // Grouped materials use their group's own compiled pipeline.
   private neutralPipeline!: GPURenderPipeline
   private neutralPipelineNoDepthWrite!: GPURenderPipeline
+  private neutralDescs: (() => [GPURenderPipelineDescriptor, GPURenderPipelineDescriptor]) | null = null
+  /** The lamp kinds the neutral pipelines were built for; null when their module names none. */
+  private neutralLampKey: string | null = null
   private depthPrepassPipeline!: GPURenderPipeline
   private solidPrepassPipeline!: GPURenderPipeline
   private hairPrimePipeline!: GPURenderPipeline
@@ -9995,7 +9998,7 @@ fn neutral(color: vec3f) -> vec3f {
     // Motion blur is a fourth: its velocity pass tests against this depth and
     // its gather rebuilds the camera's motion from it.
     const depthRead =
-      this.depthOfField.enabled || this.aovCapture || this.effects.some((e) => e.hasForeground && this.effectWorks(e)) || this.subsurfaceInUse() || this.occlusionInUse() || this.motionBlur !== null
+      this.depthOfField.enabled || this.aovCapture || this.effects.some((e) => e.hasForeground && this.effectWorks(e)) || this.subsurfaceInUse() || this.motionBlur !== null
     this.renderPassDescriptor.depthStencilAttachment!.depthStoreOp = depthRead ? "store" : "discard"
     if (depthRead) this.writeDepthOfFieldUniforms()
     // The id attachment, on exactly the same terms as the depth above it.
@@ -10580,6 +10583,7 @@ fn neutral(color: vec3f) -> vec3f {
     cullMode?: GPUCullMode
     depthStencil?: GPUDepthStencilState
     multisample?: GPUMultisampleState
+    constants?: Record<string, number>
   }): GPURenderPipelineDescriptor {
     const targets = config.fragmentTargets ?? (config.fragmentTarget ? [config.fragmentTarget] : undefined)
     return {
@@ -10593,6 +10597,7 @@ fn neutral(color: vec3f) -> vec3f {
         ? {
             module: config.shaderModule,
             entryPoint: config.fragmentEntryPoint,
+            constants: config.constants,
             targets,
           }
         : undefined,
@@ -11001,41 +11006,31 @@ fn neutral(color: vec3f) -> vec3f {
     const neutral = compileGraph(DEFAULT_GRAPH, { renderClass: "auto", alphaMode: "opaque" })
     if (!neutral.ok) throw new Error("failed to compile the neutral default graph")
     const neutralModule = this.cachedShaderModule(neutral.wgsl, "neutral base (default graph)")
-    this.initRenderPipeline(
-      this.renderPipelineDesc({
-        label: "neutral base pipeline",
-        layout: mainPipelineLayout,
-        shaderModule: neutralModule,
-        vertexBuffers: materialVertexBuffers,
-        fragmentTargets: sceneTargets,
-        cullMode: "none",
-        depthStencil: {
-          format: this.depthFormat,
-          depthWriteEnabled: true,
-          depthCompare: this.depthAhead,
-        },
-      }),
-      (p) => (this.neutralPipeline = p),
-      true,
-    )
-    // Depth-write-off twin for transparent-bucket draws (see pipelineForDrawCall).
-    this.initRenderPipeline(
-      this.renderPipelineDesc({
-        label: "neutral base pipeline (no depth write)",
-        layout: mainPipelineLayout,
-        shaderModule: neutralModule,
-        vertexBuffers: materialVertexBuffers,
-        fragmentTargets: sceneTargets,
-        cullMode: "none",
-        depthStencil: {
-          format: this.depthFormat,
-          depthWriteEnabled: false,
-          depthCompare: this.depthAhead,
-        },
-      }),
-      (p) => (this.neutralPipelineNoDepthWrite = p),
-      true,
-    )
+    // Built for the scene's lamp kinds like any look (refreshNeutralPipelines);
+    // the second is the depth-write-off twin for transparent-bucket draws (see
+    // pipelineForDrawCall).
+    const neutralLamps = neutral.wgsl.includes("override RZ_LAMP_TUBES")
+    this.neutralDescs = () =>
+      [true, false].map((depthWrite) =>
+        this.renderPipelineDesc({
+          label: depthWrite ? "neutral base pipeline" : "neutral base pipeline (no depth write)",
+          layout: mainPipelineLayout,
+          shaderModule: neutralModule,
+          vertexBuffers: materialVertexBuffers,
+          fragmentTargets: sceneTargets,
+          cullMode: "none",
+          depthStencil: {
+            format: this.depthFormat,
+            depthWriteEnabled: depthWrite,
+            depthCompare: this.depthAhead,
+          },
+          constants: neutralLamps ? this.lampConstants() : undefined,
+        }),
+      ) as [GPURenderPipelineDescriptor, GPURenderPipelineDescriptor]
+    this.neutralLampKey = neutralLamps ? this.lampKindsKey : null
+    const [neutralDesc, neutralDescNoDepthWrite] = this.neutralDescs()
+    this.initRenderPipeline(neutralDesc, (p) => (this.neutralPipeline = p), true)
+    this.initRenderPipeline(neutralDescNoDepthWrite, (p) => (this.neutralPipelineNoDepthWrite = p), true)
     // Depth-only prepass for transparent draws (see depth-prepass.ts): writes the
     // fabric's depth AFTER its color blended, so outlines drawn later are
     // occluded behind it. Color targets kept for pass compatibility, writeMask 0.
@@ -22554,8 +22549,8 @@ fn neutral(color: vec3f) -> vec3f {
   /**
    * THE LAMP KINDS THE SCENE HAS — tubes, cookies, spots — which the material
    * pipelines are built for (RZ_LAMP_* in shaders/lights.ts): a kind no lamp
-   * uses is compiled out. An effect's lamps are written on the GPU, so any
-   * effect with lamps turns every kind on.
+   * uses is compiled out. An effect's lamps are points (the emitter writes no
+   * tube, cookie or cone), so the kinds are the document's.
    */
   private lampKinds = { tubes: false, cookies: false, spots: false }
   private lampKindsKey = "---"
@@ -22570,8 +22565,7 @@ fn neutral(color: vec3f) -> vec3f {
 
   /** Called whenever the lamps or the effects change; rebuilds only on a change of KIND. */
   private updateLampKinds(doc: { tubes: boolean; cookies: boolean; spots: boolean }): void {
-    const fx = this.effects.some((e) => e.lights)
-    const next = { tubes: doc.tubes || fx, cookies: doc.cookies || fx, spots: doc.spots || fx }
+    const next = { tubes: doc.tubes, cookies: doc.cookies, spots: doc.spots }
     const key = `${next.tubes ? "t" : "-"}${next.cookies ? "c" : "-"}${next.spots ? "s" : "-"}`
     if (key === this.lampKindsKey) return
     this.lampKinds = next
@@ -22596,6 +22590,7 @@ fn neutral(color: vec3f) -> vec3f {
    * is visited again when it ends.
    */
   private refreshLampVariants(): void {
+    this.refreshNeutralPipelines()
     for (const inst of this.modelInstances.values()) {
       if (this.compilesInFlight.get(inst.name)) continue
       const stale = [...inst.styleGroups.values()].filter((i) => i.lampKey !== this.lampKindsKey)
@@ -22604,6 +22599,25 @@ fn neutral(color: vec3f) -> vec3f {
         if (this.modelInstances.get(inst.name) === inst) this.assignDrawCallGroups(inst, this.currentClaims(inst))
       })
     }
+  }
+
+  /** The neutral base, rebuilt for the lamp kinds: the old pair draws until the new one lands. */
+  private refreshNeutralPipelines(): void {
+    const key = this.lampKindsKey
+    if (!this.neutralDescs || this.neutralLampKey === null || this.neutralLampKey === key) return
+    this.neutralLampKey = key
+    const descs = this.neutralDescs()
+    void Promise.all(descs.map((d) => this.cachedRenderPipeline(d)))
+      .then(async (built) => {
+        built.forEach((p, i) => this.pipelineDescs.set(p, descs[i]))
+        await Promise.all(built.map((p) => this.buildSidedTwin(p, false)))
+        for (const p of built) void this.buildSidedTwin(p, true)
+        if (this.lampKindsKey !== key) return
+        this.neutralPipeline = built[0]
+        this.neutralPipelineNoDepthWrite = built[1]
+        this.bundlesDirty = true
+      })
+      .catch(() => {})
   }
 
   private async compileAndInstallGroup(

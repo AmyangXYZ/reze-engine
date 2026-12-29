@@ -1352,6 +1352,11 @@ fn pmx_sphere_map(base: vec3f, strength: f32, N: vec3f) -> vec3f {
 // it counted the rise twice (a third too bright in a glossy floor's
 // reflection of a strip).
 struct _RzLampPair { d: vec3f, s: vec3f, p: vec3f, q: vec3f, b: vec3f };
+// THE LOBES THIS MATERIAL READS, set per compile (compileGraph): URP's (.s) and
+// Principled's (.p, .q). A Lit at fresnel 0 reads only the first, at fresnel 1
+// only the second, and the lobe nothing reads is compiled out of every lamp.
+const RZ_LOBE_URP: bool = /*RZ_LOBE_URP*/true;
+const RZ_LOBE_PRINCIPLED: bool = /*RZ_LOBE_PRINCIPLED*/true;
 var<private> _rzLampPrincipled: vec3f = vec3f(0.0);
 var<private> _rzLampPrincipledGrazing: vec3f = vec3f(0.0);
 
@@ -1402,8 +1407,14 @@ fn _rzTubeSample(x: vec3f, p: vec3f, n: vec3f, v: vec3f, roughness: f32, facing:
   let cr = max(dot(n, l), 0.0);
   if (ce <= 0.0 || cr <= 0.0) { return vec3f(0.0); }
   let k = ce / max(rr * rr, bulb * bulb);
-  let pp = _rzGgxSmith(n, l, v, roughness) * cr * k;
-  return vec3f(bsdf_urp(n, l, v, cr, roughness) * k, pp, pp * _rzGrazing(l, v));
+  var lobes = vec3f(0.0);
+  if (RZ_LOBE_URP) { lobes.x = bsdf_urp(n, l, v, cr, roughness) * k; }
+  if (RZ_LOBE_PRINCIPLED) {
+    let pp = _rzGgxSmith(n, l, v, roughness) * cr * k;
+    lobes.y = pp;
+    lobes.z = pp * _rzGrazing(l, v);
+  }
+  return lobes;
 }
 
 /**
@@ -1550,14 +1561,16 @@ fn _rzLampOne(i: u32, p: vec3f, n: vec3f, v: vec3f, roughness: f32) -> _RzLampPa
   if (ndlD > 0.0) { out.d = c * (ndlD * falloff * aim * aim); }
   if (ndl > 0.0) {
     let k = falloff * aim * aim * rzLightSpecular(i);
-    out.s = c * (bsdf_urp(n, toLight, v, ndl, roughness) * k);
+    if (RZ_LOBE_URP) { out.s = c * (bsdf_urp(n, toLight, v, ndl, roughness) * k); }
     // A lamp with a size is a wider highlight (Karis' sphere light: the lobe
     // opened by the angle the bulb fills). Principled's lobe only: URP's
     // lamps are points, and a game stage's highlights stay as they were. A
     // lamp that names no size (the default bulb) is a point here too.
-    let wide = sqrt(clamp(roughness * roughness + max(bulb - RZ_LAMP_NEAR, 0.0) / (2.0 * max(dist, 1e-4)), 0.0, 1.0));
-    out.p = c * (_rzGgxSmith(n, toLight, v, wide) * ndl * k);
-    out.q = out.p * _rzGrazing(toLight, v);
+    if (RZ_LOBE_PRINCIPLED) {
+      let wide = sqrt(clamp(roughness * roughness + max(bulb - RZ_LAMP_NEAR, 0.0) / (2.0 * max(dist, 1e-4)), 0.0, 1.0));
+      out.p = c * (_rzGgxSmith(n, toLight, v, wide) * ndl * k);
+      out.q = out.p * _rzGrazing(toLight, v);
+    }
   }
   return out;
 }
@@ -1818,10 +1831,11 @@ fn urp_lit(base: vec3f, metallic: f32, smoothness: f32, spec: f32, occlusion: f3
     _rzLampDiffuseTaken = true;
   }
   let ao = clamp(occlusion, 0.0, 1.0);
-  let urpSpec = specular * (bsdf_urp(N, L, V, NL, r) * sun_rgb * shadow + lampSpec);
+  var urpSpec = vec3f(0.0);
+  if (RZ_LOBE_URP) { urpSpec = specular * (bsdf_urp(N, L, V, NL, r) * sun_rgb * shadow + lampSpec); }
   var directSpec = urpSpec;
   let fz = clamp(fresnel, 0.0, 1.0);
-  if (fz > 0.0) {
+  if (RZ_LOBE_PRINCIPLED && fz > 0.0) {
     let sunP = _rzGgxSmith(N, L, V, r) * NL * sun_rgb * shadow;
     let principled = specular * (sunP + _rzLampPrincipled)
                    + (vec3f(1.0) - specular) * (sunP * _rzGrazing(L, V) + _rzLampPrincipledGrazing);
