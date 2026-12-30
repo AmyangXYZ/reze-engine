@@ -1268,7 +1268,16 @@ interface ModelInstance {
    *  model has one. `vertices` and `base` are those two as the model was bound,
    *  for when a sheet stops; `dt` is the time since the sheets last stepped,
    *  null when nothing has asked for a step. */
-  cloth?: { sims: Map<string, ClothGpu>; vertices: Float32Array<ArrayBuffer>; base: Float32Array<ArrayBuffer> | null; dt: number | null }
+  cloth?: {
+    sims: Map<string, ClothGpu>
+    /** The materials the one sheet is made of, their colliders and options: what a rebuild starts from. */
+    materials: string[]
+    colliders: string[]
+    options?: Partial<ClothOptions>
+    vertices: Float32Array<ArrayBuffer>
+    base: Float32Array<ArrayBuffer> | null
+    dt: number | null
+  }
   vertexBuffer: GPUBuffer
   indexBuffer: GPUBuffer
   jointsBuffer: GPUBuffer
@@ -16919,11 +16928,13 @@ fn neutral(color: vec3f) -> vec3f {
   }
 
   /**
-   * Simulate one material of a model as cloth lying on its `colliders` (the
-   * names of the body's materials). The sheet starts where the skeleton has it.
-   * False when the model or a material is missing, or the material has no faces.
+   * Simulate materials of a model as cloth lying on its `colliders` (the names
+   * of the body's materials). A model's cloth is ONE sheet: the materials given
+   * are joined where they meet, and replace any it simulated before. The sheet
+   * starts where the skeleton has it. False when the model is missing or none
+   * of the materials has faces.
    */
-  setCloth(modelName: string, material: string, colliders: readonly string[], options?: Partial<ClothOptions>): boolean {
+  setCloth(modelName: string, material: string | readonly string[], colliders: readonly string[], options?: Partial<ClothOptions>): boolean {
     const inst = this.modelInstances.get(modelName)
     if (!inst) return false
     const model = inst.model
@@ -16933,23 +16944,23 @@ fn neutral(color: vec3f) -> vec3f {
       runs.set(m.name, [at, m.vertexCount])
       at += m.vertexCount
     }
-    const cloth = runs.get(material)
-    if (!cloth || cloth[1] < 3) return false
+    const materials = [...new Set(typeof material === "string" ? [material] : material)].filter((name) => (runs.get(name)?.[1] ?? 0) >= 3)
+    if (!materials.length) return false
     const bodies: [number, number][] = []
     for (const name of colliders) {
       const run = runs.get(name)
-      if (run && name !== material) bodies.push(run)
+      if (run && !materials.includes(name)) bodies.push(run)
     }
     const dynamicBones = new Set<number>()
     for (const rb of model.getRigidbodies()) if (rb.type !== 0 && rb.boneIndex >= 0) dynamicBones.add(rb.boneIndex)
-    this.clearCloth(modelName, material)
+    this.clearCloth(modelName)
     const skinning = model.getSkinning()
     const vertices = model.getVertices()
     const sim = new ClothSim(
       {
         vertices,
         indices: model.getIndices(),
-        cloth,
+        cloth: materials.map((name) => runs.get(name)!),
         colliders: bodies,
         joints: skinning.joints,
         weights: skinning.weights,
@@ -16958,43 +16969,57 @@ fn neutral(color: vec3f) -> vec3f {
       },
       options,
     )
-    if (!inst.cloth) {
-      let base: Float32Array<ArrayBuffer> | null = null
-      if (inst.gpuMorph) {
-        const V = vertices.length / 8
-        base = new Float32Array(V * 5)
-        for (let v = 0; v < V; v++) {
-          base[v * 5] = vertices[v * 8]
-          base[v * 5 + 1] = vertices[v * 8 + 1]
-          base[v * 5 + 2] = vertices[v * 8 + 2]
-          base[v * 5 + 3] = vertices[v * 8 + 6]
-          base[v * 5 + 4] = vertices[v * 8 + 7]
-        }
+    let base: Float32Array<ArrayBuffer> | null = null
+    if (inst.gpuMorph) {
+      const V = vertices.length / 8
+      base = new Float32Array(V * 5)
+      for (let v = 0; v < V; v++) {
+        base[v * 5] = vertices[v * 8]
+        base[v * 5 + 1] = vertices[v * 8 + 1]
+        base[v * 5 + 2] = vertices[v * 8 + 2]
+        base[v * 5 + 3] = vertices[v * 8 + 6]
+        base[v * 5 + 4] = vertices[v * 8 + 7]
       }
-      inst.cloth = { sims: new Map(), vertices: vertices.slice(), base, dt: null }
     }
-    inst.cloth.sims.set(material, new ClothGpu(this.device, sim, inst.skinMatrixBuffer, inst.vertexBuffer, inst.gpuMorph?.baseBuf ?? null))
+    inst.cloth = {
+      sims: new Map([["sheet", new ClothGpu(this.device, sim, inst.skinMatrixBuffer, inst.vertexBuffer, inst.gpuMorph?.baseBuf ?? null)]]),
+      materials,
+      colliders: [...colliders],
+      options,
+      vertices: vertices.slice(),
+      base,
+      dt: null,
+    }
     return true
   }
 
-  /** Stop simulating a model's cloth: one material's, or all of it. Its vertices return to the skeleton. */
+  /**
+   * Stop simulating a model's cloth: one material's, or all of it. Its vertices
+   * return to the skeleton; with one material taken out, the rest is one sheet
+   * again, started where the skeleton has it.
+   */
   clearCloth(modelName: string, material?: string): void {
     const inst = this.modelInstances.get(modelName)
-    if (!inst?.cloth) return
-    for (const [name, gpu] of [...inst.cloth.sims]) {
-      if (material !== undefined && name !== material) continue
-      gpu.sim.restore(inst.cloth.vertices, inst.cloth.base ?? undefined)
+    const cloth = inst?.cloth
+    if (!inst || !cloth) return
+    if (material !== undefined && !cloth.materials.includes(material)) return
+    for (const gpu of cloth.sims.values()) {
+      gpu.sim.restore(cloth.vertices, cloth.base ?? undefined)
       this.uploadCloth(inst, gpu.sim)
       gpu.destroy()
-      inst.cloth.sims.delete(name)
     }
     if (inst.gpuMorph) inst.gpuMorph.dispatchNeeded = true
-    if (!inst.cloth.sims.size) inst.cloth = undefined
+    inst.cloth = undefined
+    const rest = material === undefined ? [] : cloth.materials.filter((name) => name !== material)
+    if (rest.length) this.setCloth(modelName, rest, cloth.colliders, cloth.options)
   }
 
-  /** The cloth materials a model simulates, each with how its sheet is divided. */
+  /** The cloth materials a model simulates, each with how their one sheet is divided. */
   getCloth(modelName: string): { material: string; particles: number; riding: number; driven: number; free: number }[] {
-    return [...(this.modelInstances.get(modelName)?.cloth?.sims ?? [])].map(([material, gpu]) => ({ material, ...gpu.info }))
+    const cloth = this.modelInstances.get(modelName)?.cloth
+    if (!cloth) return []
+    const info = [...cloth.sims.values()][0].info
+    return cloth.materials.map((material) => ({ material, ...info }))
   }
 
   /** A cloth's vertices to the GPU: the vertex buffer, and the morph compute's base. */

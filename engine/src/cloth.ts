@@ -65,8 +65,8 @@ export interface ClothSource {
   /** The model's vertex data in bind pose: 8 floats a vertex (position, normal, uv). */
   vertices: Float32Array
   indices: Uint32Array
-  /** The cloth material's run of the index buffer. */
-  cloth: readonly [start: number, count: number]
+  /** The cloth's runs of the index buffer: one material's, or several that make one sheet. */
+  cloth: readonly [start: number, count: number] | readonly (readonly [start: number, count: number])[]
   /** The runs of the materials the cloth lies on. */
   colliders: readonly (readonly [start: number, count: number])[]
   /** Four bone indices a vertex. */
@@ -177,13 +177,15 @@ export class ClothSim {
     const bind = this.bind
 
     // ── particles: the material's vertices welded by position ──
-    const [cStart, cCount] = src.cloth
+    // one material's run of the index buffer, or several: together they are one sheet
+    const ranges = (typeof src.cloth[0] === "number" ? [src.cloth] : src.cloth) as readonly (readonly [number, number])[]
     const seen = new Map<number, number>()
     const weld = new Map<string, number>()
     const verts: number[] = []
     const vertParticle: number[] = []
     const rep: number[] = []
-    for (let i = cStart; i < cStart + cCount; i++) {
+    for (const [cStart, cCount] of ranges)
+     for (let i = cStart; i < cStart + cCount; i++) {
       const v = indices[i]
       if (seen.has(v)) continue
       const k = `${bind[v * STRIDE].toFixed(4)},${bind[v * STRIDE + 1].toFixed(4)},${bind[v * STRIDE + 2].toFixed(4)}`
@@ -202,7 +204,7 @@ export class ClothSim {
     // inner particle across from them, and are drawn that far off it.
     const lift = new Float32Array(verts.length)
     {
-      const twin = outerLayer(bind, rep, verts, vertParticle, indices, cStart, cCount, src.colliders)
+      const twin = outerLayer(bind, rep, verts, vertParticle, indices, ranges, src.colliders)
       if (twin) {
         const renumber = new Int32Array(rep.length).fill(-1)
         const kept: number[] = []
@@ -233,7 +235,8 @@ export class ClothSim {
     }
 
     const tris: number[] = []
-    for (let i = cStart; i + 2 < cStart + cCount; i += 3) {
+    for (const [cStart, cCount] of ranges)
+     for (let i = cStart; i + 2 < cStart + cCount; i += 3) {
       const a = seen.get(indices[i])!
       const b = seen.get(indices[i + 1])!
       const c = seen.get(indices[i + 2])!
@@ -1286,8 +1289,7 @@ function outerLayer(
   verts: number[],
   vertParticle: number[],
   indices: Uint32Array | Uint16Array | ArrayLike<number>,
-  cStart: number,
-  cCount: number,
+  ranges: readonly (readonly [number, number])[],
   colliders: readonly (readonly [number, number])[],
 ): { leader: Int32Array; lift: Float32Array } | null {
   const P = rep.length
@@ -1297,7 +1299,8 @@ function outerLayer(
   for (let p = 0; p < P; p++) for (let k = 0; k < 3; k++) pos[p * 3 + k] = bind[rep[p] * STRIDE + k]
   const nor = new Float64Array(P * 3)
   const edges = new Set<number>()
-  for (let i = cStart; i + 2 < cStart + cCount; i += 3) {
+  for (const [cStart, cCount] of ranges)
+   for (let i = cStart; i + 2 < cStart + cCount; i += 3) {
     const a = of.get(indices[i])!
     const b = of.get(indices[i + 1])!
     const c = of.get(indices[i + 2])!
