@@ -203,6 +203,9 @@ export class ClothSim {
     // the hems. The inner one is simulated; the outer one's vertices take the
     // inner particle across from them, and are drawn that far off it.
     const lift = new Float32Array(verts.length)
+    const outerVert = new Set<number>()
+    /** Inner particles with an outer vertex across from them. */
+    const led = new Set<number>()
     {
       const twin = outerLayer(bind, rep, verts, vertParticle, indices, ranges, src.colliders)
       if (twin) {
@@ -214,7 +217,11 @@ export class ClothSim {
           const lead = twin.leader[q]
           if (lead >= 0) lift[i] = twin.lift[q]
           vertParticle[i] = renumber[lead >= 0 ? lead : q]
-          seen.set(verts[i], lift[i] !== 0 ? -1 : vertParticle[i])
+          seen.set(verts[i], vertParticle[i])
+          if (lift[i] !== 0) {
+            outerVert.add(verts[i])
+            led.add(vertParticle[i])
+          }
         }
         rep.length = 0
         rep.push(...kept)
@@ -234,14 +241,37 @@ export class ClothSim {
       i = j + 1
     }
 
+    // The inner sheet of a thick garment: what its led particles reach through
+    // triangles with no outer corner. Trim sewn only to the outside is past it.
+    const group = Int32Array.from({ length: P }, (_, p) => p)
+    const root = (p: number) => {
+      while (group[p] !== p) p = group[p] = group[group[p]]
+      return p
+    }
+    if (led.size)
+      for (const [cStart, cCount] of ranges)
+        for (let i = cStart; i + 2 < cStart + cCount; i += 3) {
+          if (outerVert.has(indices[i]) || outerVert.has(indices[i + 1]) || outerVert.has(indices[i + 2])) continue
+          const a = root(seen.get(indices[i])!)
+          group[root(seen.get(indices[i + 1])!)] = a
+          group[root(seen.get(indices[i + 2])!)] = a
+        }
+    const innerRoots = new Set<number>()
+    for (const p of led) innerRoots.add(root(p))
+    const inner = (p: number) => innerRoots.has(root(p))
     const tris: number[] = []
     for (const [cStart, cCount] of ranges)
      for (let i = cStart; i + 2 < cStart + cCount; i += 3) {
       const a = seen.get(indices[i])!
       const b = seen.get(indices[i + 1])!
       const c = seen.get(indices[i + 2])!
-      // the outer sheet's triangles, and the hems joining it, are drawn only
-      if (a < 0 || b < 0 || c < 0) continue
+      // The outer sheet's triangles, and the hems joining it to the inner one,
+      // are drawn only. One that joins it to something else (trim sewn on the
+      // outside) is the sheet's: its outer corners are the particles across.
+      const oa = outerVert.has(indices[i])
+      const ob = outerVert.has(indices[i + 1])
+      const oc = outerVert.has(indices[i + 2])
+      if ((oa || ob || oc) && (oa || inner(a)) && (ob || inner(b)) && (oc || inner(c))) continue
       if (a !== b && b !== c && a !== c) tris.push(a, b, c)
     }
     this.tris = Int32Array.from(tris)
@@ -1317,6 +1347,14 @@ function outerLayer(
     const l = Math.hypot(nor[p * 3], nor[p * 3 + 1], nor[p * 3 + 2]) || 1
     for (let k = 0; k < 3; k++) nor[p * 3 + k] /= l
   }
+  // which way the triangles wind against the material's own normals: "behind" follows the normals
+  let wind = 0
+  for (let i = 0; i < verts.length; i++) {
+    const v = verts[i] * STRIDE
+    const q = vertParticle[i] * 3
+    wind += nor[q] * bind[v + 3] + nor[q + 1] * bind[v + 4] + nor[q + 2] * bind[v + 5]
+  }
+  const facingSign = wind < 0 ? -1 : 1
   // each particle's nearest one behind it, facing the other way
   const cell = (x: number, y: number, z: number) =>
     (Math.imul(Math.floor(x / THICK_REACH), 73856093) ^ Math.imul(Math.floor(y / THICK_REACH), 19349663) ^ Math.imul(Math.floor(z / THICK_REACH), 83492791)) | 0
@@ -1345,7 +1383,7 @@ function outerLayer(
             if (d2 >= best || d2 < 1e-10) continue
             if (facing) {
               if (nor[p * 3] * nor[q * 3] + nor[p * 3 + 1] * nor[q * 3 + 1] + nor[p * 3 + 2] * nor[q * 3 + 2] > -0.5) continue
-              const along = ex * nor[p * 3] + ey * nor[p * 3 + 1] + ez * nor[p * 3 + 2]
+              const along = (ex * nor[p * 3] + ey * nor[p * 3 + 1] + ez * nor[p * 3 + 2]) * facingSign
               if (along >= 0 || along * along < d2 * 0.8) continue
             } else if (!among!(q)) continue
             best = d2
