@@ -89,6 +89,8 @@ export const MAX_DT = 1 / 10
 export const JUMP = 3
 /** The most a thick garment's two sheets are apart: 8 mm. */
 const THICK_REACH = 0.1
+/** How near the sheet a loose piece is to go with it: 1.6 cm. */
+const FOLLOW_REACH = 0.2
 /** Body vertices spread evenly over the surface: where a particle's search for the surface restarts. */
 export const MARKS = 96
 /** The most a frame simulates, in sixtieths of a second: a slower frame's cloth runs slow. */
@@ -109,6 +111,10 @@ export class ClothSim {
   private readonly vertParticle: Int32Array
   /** How far along its particle's normal each vertex is drawn: the outer sheet of a thick garment. */
   private readonly lift: Float32Array
+  /** A loose piece's particles: the three sheet particles each is drawn from (-1: its own place), */
+  private readonly followTri: Int32Array
+  /** and where against them, five numbers a particle: see followSheet. */
+  private readonly followW: Float32Array
   private readonly rep: Int32Array
   private readonly tris: Int32Array
   private readonly normalSign: number
@@ -408,20 +414,51 @@ export class ClothSim {
     this.bindW = new Float32Array(P * 3)
     this.bindOff = new Float32Array(P * 3)
     const frame = new Float64Array(12)
+    // the body's vertices in a grid, so the nearest is found ring by ring
+    const CELL = 0.5
+    const bodyCell = (i: number, j: number, k: number) => (Math.imul(i, 73856093) ^ Math.imul(j, 19349663) ^ Math.imul(k, 83492791)) | 0
+    const bodyGrid = new Map<number, number[]>()
+    for (let i = 0; i < S; i++) {
+      const key = bodyCell(Math.floor(rest0[i * 3] / CELL), Math.floor(rest0[i * 3 + 1] / CELL), Math.floor(rest0[i * 3 + 2] / CELL))
+      let list = bodyGrid.get(key)
+      if (!list) bodyGrid.set(key, (list = []))
+      list.push(i)
+    }
     for (let p = 0; p < P; p++) {
       let best = Infinity
       let bi = -1
       const px = rest[p * 3]
       const py = rest[p * 3 + 1]
       const pz = rest[p * 3 + 2]
-      for (let i = 0; i < S; i++) {
-        const v = cRep[i] * STRIDE
-        const d = (bind[v] - px) ** 2 + (bind[v + 1] - py) ** 2 + (bind[v + 2] - pz) ** 2
-        if (d < best) {
-          best = d
-          bi = i
+      const ci = Math.floor(px / CELL)
+      const cj = Math.floor(py / CELL)
+      const ck = Math.floor(pz / CELL)
+      // Ring r holds nothing nearer than (r - 1) cells, so the search ends
+      // once the best found is nearer than the next ring can be.
+      for (let r = 0; r <= 48 && (bi < 0 || best > ((r - 1) * CELL) ** 2); r++)
+        for (let i = -r; i <= r; i++)
+          for (let j = -r; j <= r; j++) {
+            const edge = Math.abs(i) === r || Math.abs(j) === r
+            for (let k = -r; k <= r; k += edge || r === 0 ? 1 : 2 * r) {
+              const list = bodyGrid.get(bodyCell(ci + i, cj + j, ck + k))
+              if (!list) continue
+              for (const q of list) {
+                const d = (rest0[q * 3] - px) ** 2 + (rest0[q * 3 + 1] - py) ** 2 + (rest0[q * 3 + 2] - pz) ** 2
+                if (d < best || (d === best && q < bi)) {
+                  best = d
+                  bi = q
+                }
+              }
+            }
+          }
+      if (bi < 0)
+        for (let i = 0; i < S; i++) {
+          const d = (rest0[i * 3] - px) ** 2 + (rest0[i * 3 + 1] - py) ** 2 + (rest0[i * 3 + 2] - pz) ** 2
+          if (d < best) {
+            best = d
+            bi = i
+          }
         }
-      }
       this.near0[p] = bi
       // to the surface itself: the nearest point of the triangles at that vertex
       for (let j = this.vtStart[bi]; j < this.vtStart[bi + 1]; j++) {
@@ -608,6 +645,15 @@ export class ClothSim {
     this.maxDist = new Float64Array(P)
     for (let p = 0; p < P; p++) this.maxDist[p] = Number.isFinite(path[p]) ? this.options.freedom * path[p] : 0
 
+    // Loose pieces: stitching, bows and trim that are their own meshes, joined
+    // to nothing that rides the body. One that touches the sheet goes with it:
+    // each of its particles is drawn from the sheet triangle nearest it.
+    {
+      const follow = followSheet(rest, this.tris, path)
+      this.followTri = follow.tri
+      this.followW = follow.w
+    }
+
     // a constraint between two attached particles has nothing to move
     {
       const keep: number[] = []
@@ -644,6 +690,8 @@ export class ClothSim {
       verts: this.verts,
       vertParticle: this.vertParticle,
       lift: this.lift,
+      followTri: this.followTri,
+      followW: this.followW,
       rep: this.rep,
       tris: this.tris,
       normalSign: this.normalSign,
@@ -1273,9 +1321,33 @@ export class ClothSim {
       // the outer sheet of a thick garment: off its particle, along the normal
       const up = this.lift[i]
       const nl = up !== 0 ? up / (Math.hypot(nor[p], nor[p + 1], nor[p + 2]) || 1) : 0
-      const px = x[p] + nor[p] * nl - tx
-      const py = x[p + 1] + nor[p + 1] * nl - ty
-      const pz = x[p + 2] + nor[p + 2] * nl - tz
+      let wx = x[p] + nor[p] * nl
+      let wy = x[p + 1] + nor[p + 1] * nl
+      let wz = x[p + 2] + nor[p + 2] * nl
+      // a loose piece's vertex: off the sheet triangle it goes with
+      const fa = this.followTri[p]
+      if (fa >= 0) {
+        const a = fa * 3
+        const b = this.followTri[p + 1] * 3
+        const c = this.followTri[p + 2] * 3
+        const fw = (p / 3) * 5
+        const ux = x[b] - x[a], uy = x[b + 1] - x[a + 1], uz = x[b + 2] - x[a + 2]
+        const vx = x[c] - x[a], vy = x[c + 1] - x[a + 1], vz = x[c + 2] - x[a + 2]
+        let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx
+        const nl2 = Math.hypot(nx, ny, nz) || 1
+        const ul = Math.hypot(ux, uy, uz) || 1
+        nx /= nl2; ny /= nl2; nz /= nl2
+        const ex = ux / ul, ey = uy / ul, ez = uz / ul
+        const gx = ny * ez - nz * ey, gy = nz * ex - nx * ez, gz = nx * ey - ny * ex
+        const fu = this.followW[fw], fv = this.followW[fw + 1]
+        const ot = this.followW[fw + 2], ob = this.followW[fw + 3], on = this.followW[fw + 4]
+        wx = x[a] + ux * fu + vx * fv + ex * ot + gx * ob + nx * on
+        wy = x[a + 1] + uy * fu + vy * fv + ey * ot + gy * ob + ny * on
+        wz = x[a + 2] + uz * fu + vz * fv + ez * ot + gz * ob + nz * on
+      }
+      const px = wx - tx
+      const py = wy - ty
+      const pz = wz - tz
       const bx = i00 * px + i01 * py + i02 * pz
       const by = i10 * px + i11 * py + i12 * pz
       const bz = i20 * px + i21 * py + i22 * pz
@@ -1288,7 +1360,10 @@ export class ClothSim {
       nz *= l
       const o = v * STRIDE
       out[o] = bx; out[o + 1] = by; out[o + 2] = bz
-      out[o + 3] = nx; out[o + 4] = ny; out[o + 5] = nz
+      // a loose piece keeps its own normals: it is a shape of its own, not the sheet's surface
+      if (fa < 0) {
+        out[o + 3] = nx; out[o + 4] = ny; out[o + 5] = nz
+      }
       if (base) {
         base[v * 5] = bx
         base[v * 5 + 1] = by
@@ -1404,9 +1479,10 @@ function outerLayer(
     list.push(p)
   }
   // a twin is of the same piece: stitching lying on a panel is not its other side
+  const pieceId = Int32Array.from({ length: P }, (_, p) => pieceOf(p))
   const twin = (p: number) => {
-    const r = pieceOf(p)
-    const same = (q: number) => pieceOf(q) === r
+    const r = pieceId[p]
+    const same = (q: number) => pieceId[q] === r
     const q = nearest(p, true, same)
     return q >= 0 && nearest(q, true, same) === p ? q : -1
   }
@@ -1517,4 +1593,175 @@ function outerLayer(
     if (q >= 0) follow(p, q)
   }
   return { leader, lift }
+}
+
+/**
+ * What a garment's loose pieces go with. A piece is loose when nothing of it
+ * rides the body (`path` infinite all over it); one with a particle within
+ * FOLLOW_REACH of the rest of the sheet follows it. For each such particle:
+ * the sheet triangle nearest it (`tri`, three particles, -1 for a particle
+ * that keeps its own place) and its place against that triangle (`w`, five
+ * numbers: the triangle's point nearest it along the two edges from the first
+ * corner, then the offset from that point along the first edge, across it and
+ * off the plane).
+ */
+function followSheet(rest: Float64Array, tris: Int32Array, path: Float64Array): { tri: Int32Array; w: Float32Array } {
+  const P = path.length
+  const tri = new Int32Array(P * 3).fill(-1)
+  const w = new Float32Array(P * 5)
+  // pieces, by the triangles' edges
+  const piece = Int32Array.from({ length: P }, (_, p) => p)
+  const pieceOf = (p: number) => {
+    while (piece[p] !== p) p = piece[p] = piece[piece[p]]
+    return p
+  }
+  for (let t = 0; t < tris.length; t += 3) {
+    const a = pieceOf(tris[t])
+    piece[pieceOf(tris[t + 1])] = a
+    piece[pieceOf(tris[t + 2])] = a
+  }
+  const held = new Uint8Array(P)
+  for (let p = 0; p < P; p++) if (Number.isFinite(path[p])) held[pieceOf(p)] = 1
+  let loose = 0
+  for (let p = 0; p < P; p++) if (!held[pieceOf(p)]) loose++
+  if (!loose || loose === P) return { tri, w }
+
+  // the held sheet's triangles, in a grid by where they reach
+  const cellOf = (x: number, y: number, z: number) =>
+    (Math.imul(Math.floor(x / FOLLOW_REACH), 73856093) ^ Math.imul(Math.floor(y / FOLLOW_REACH), 19349663) ^ Math.imul(Math.floor(z / FOLLOW_REACH), 83492791)) | 0
+  const grid = new Map<number, number[]>()
+  for (let t = 0; t < tris.length; t += 3) {
+    if (!held[pieceOf(tris[t])]) continue
+    const a = tris[t] * 3, b = tris[t + 1] * 3, c = tris[t + 2] * 3
+    const lo = [0, 1, 2].map((k) => Math.floor(Math.min(rest[a + k], rest[b + k], rest[c + k]) / FOLLOW_REACH))
+    const hi = [0, 1, 2].map((k) => Math.floor(Math.max(rest[a + k], rest[b + k], rest[c + k]) / FOLLOW_REACH))
+    for (let i = lo[0]; i <= hi[0]; i++)
+      for (let j = lo[1]; j <= hi[1]; j++)
+        for (let k = lo[2]; k <= hi[2]; k++) {
+          const key = (Math.imul(i, 73856093) ^ Math.imul(j, 19349663) ^ Math.imul(k, 83492791)) | 0
+          let list = grid.get(key)
+          if (!list) grid.set(key, (list = []))
+          list.push(t)
+        }
+  }
+  // squared distance from a point to a triangle (Ericson, Real-Time Collision Detection 5.1.5)
+  let atU = 0
+  let atV = 0
+  const distance2 = (px: number, py: number, pz: number, t: number): number => {
+    const a = tris[t] * 3, b = tris[t + 1] * 3, c = tris[t + 2] * 3
+    const abx = rest[b] - rest[a], aby = rest[b + 1] - rest[a + 1], abz = rest[b + 2] - rest[a + 2]
+    const acx = rest[c] - rest[a], acy = rest[c + 1] - rest[a + 1], acz = rest[c + 2] - rest[a + 2]
+    const apx = px - rest[a], apy = py - rest[a + 1], apz = pz - rest[a + 2]
+    const d1 = abx * apx + aby * apy + abz * apz
+    const d2 = acx * apx + acy * apy + acz * apz
+    let u = 0
+    let v = 0
+    if (d1 <= 0 && d2 <= 0) {
+      // at a
+    } else {
+      const bpx = px - rest[b], bpy = py - rest[b + 1], bpz = pz - rest[b + 2]
+      const d3 = abx * bpx + aby * bpy + abz * bpz
+      const d4 = acx * bpx + acy * bpy + acz * bpz
+      const cpx = px - rest[c], cpy = py - rest[c + 1], cpz = pz - rest[c + 2]
+      const d5 = abx * cpx + aby * cpy + abz * cpz
+      const d6 = acx * cpx + acy * cpy + acz * cpz
+      const vc = d1 * d4 - d3 * d2
+      const vb = d5 * d2 - d1 * d6
+      const va = d3 * d6 - d5 * d4
+      if (d3 >= 0 && d4 <= d3) u = 1
+      else if (vc <= 0 && d1 >= 0 && d3 <= 0) u = d1 / (d1 - d3)
+      else if (d6 >= 0 && d5 <= d6) v = 1
+      else if (vb <= 0 && d2 >= 0 && d6 <= 0) v = d2 / (d2 - d6)
+      else if (va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0) {
+        v = (d4 - d3) / (d4 - d3 + (d5 - d6))
+        u = 1 - v
+      } else {
+        const den = 1 / (va + vb + vc)
+        u = vb * den
+        v = vc * den
+      }
+    }
+    atU = u
+    atV = v
+    const ex = apx - abx * u - acx * v, ey = apy - aby * u - acy * v, ez = apz - abz * u - acz * v
+    return ex * ex + ey * ey + ez * ez
+  }
+  // the held triangle nearest a point, among the cells within `r` of its own
+  const nearestIn = (p: number, r: number): number => {
+    const x = rest[p * 3], y = rest[p * 3 + 1], z = rest[p * 3 + 2]
+    let best = (r * FOLLOW_REACH) ** 2
+    let found = -1
+    for (let dx = -r; dx <= r; dx++)
+      for (let dy = -r; dy <= r; dy++)
+        for (let dz = -r; dz <= r; dz++) {
+          const list = grid.get(cellOf(x + dx * FOLLOW_REACH, y + dy * FOLLOW_REACH, z + dz * FOLLOW_REACH))
+          if (!list) continue
+          for (const t of list) {
+            const d = distance2(x, y, z, t)
+            if (d < best) {
+              best = d
+              found = t
+            }
+          }
+        }
+    return found
+  }
+  // each loose particle's nearest held triangle within reach
+  const near = new Int32Array(P).fill(-1)
+  const touches = new Uint8Array(P)
+  for (let p = 0; p < P; p++) {
+    if (held[pieceOf(p)]) continue
+    near[p] = nearestIn(p, 1)
+    if (near[p] >= 0) touches[pieceOf(p)] = 1
+  }
+  // the rest of a touching piece (a bow's loops): its nearest triangle a little further off
+  for (let p = 0; p < P; p++) {
+    if (near[p] >= 0 || !touches[pieceOf(p)]) continue
+    for (let r = 2; r <= 6 && near[p] < 0; r += 2) near[p] = nearestIn(p, r)
+  }
+  // and past that, the triangle of the nearest particle that has one
+  const beside: number[][] = Array.from({ length: P }, () => [])
+  for (let t = 0; t < tris.length; t += 3) {
+    if (!touches[pieceOf(tris[t])]) continue
+    for (let e = 0; e < 3; e++) beside[tris[t + e]].push(tris[t + ((e + 1) % 3)], tris[t + ((e + 2) % 3)])
+  }
+  const queue: number[] = []
+  for (let p = 0; p < P; p++) if (near[p] >= 0) queue.push(p)
+  for (let i = 0; i < queue.length; i++)
+    for (const q of beside[queue[i]])
+      if (near[q] < 0) {
+        near[q] = near[queue[i]]
+        queue.push(q)
+      }
+  // Its place against the triangle: the point of the triangle nearest it, and
+  // from there an offset in the triangle's own frame (along its first edge,
+  // across it, and off its plane), which turns with the triangle and is not
+  // stretched by a thin one.
+  for (let p = 0; p < P; p++) {
+    const t = near[p]
+    if (t < 0 || !touches[pieceOf(p)]) continue
+    const a = tris[t] * 3, b = tris[t + 1] * 3, c = tris[t + 2] * 3
+    const ux = rest[b] - rest[a], uy = rest[b + 1] - rest[a + 1], uz = rest[b + 2] - rest[a + 2]
+    const vx = rest[c] - rest[a], vy = rest[c + 1] - rest[a + 1], vz = rest[c + 2] - rest[a + 2]
+    let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx
+    const nl = Math.hypot(nx, ny, nz)
+    const ul = Math.hypot(ux, uy, uz)
+    if (nl < 1e-12 || ul < 1e-9) continue
+    nx /= nl; ny /= nl; nz /= nl
+    const tx = ux / ul, ty = uy / ul, tz = uz / ul
+    const bx = ny * tz - nz * ty, by = nz * tx - nx * tz, bz = nx * ty - ny * tx
+    distance2(rest[p * 3], rest[p * 3 + 1], rest[p * 3 + 2], t)
+    const dx = rest[p * 3] - (rest[a] + ux * atU + vx * atV)
+    const dy = rest[p * 3 + 1] - (rest[a + 1] + uy * atU + vy * atV)
+    const dz = rest[p * 3 + 2] - (rest[a + 2] + uz * atU + vz * atV)
+    tri[p * 3] = tris[t]
+    tri[p * 3 + 1] = tris[t + 1]
+    tri[p * 3 + 2] = tris[t + 2]
+    w[p * 5] = atU
+    w[p * 5 + 1] = atV
+    w[p * 5 + 2] = dx * tx + dy * ty + dz * tz
+    w[p * 5 + 3] = dx * bx + dy * by + dz * bz
+    w[p * 5 + 4] = dx * nx + dy * ny + dz * nz
+  }
+  return { tri, w }
 }

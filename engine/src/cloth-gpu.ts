@@ -468,11 +468,12 @@ fn closest(a: vec3f, b: vec3f, c: vec3f, p: vec3f) -> vec3f {
       ["ro", "rv", "array<RenderVert>"],
       ["ro", "X", "array<vec4f>"],
       ["ro", "pnor", "array<vec4f>"],
+      ["ro", "follow", "array<Follow>"],
       ["rw", "vb", "array<f32>"],
       ["rw", "base", "array<f32>"],
     ],
     code:
-      `struct RenderVert { ids: vec4u, joints: vec4u, weights: vec4f }\n` +
+      `struct RenderVert { ids: vec4u, joints: vec4u, weights: vec4f }\nstruct Follow { tri: vec4u, w: vec4f }\n` +
       MAIN(`
   if (i >= F.R) { return; }
   let r = rv[i];
@@ -493,13 +494,30 @@ fn closest(a: vec3f, b: vec3f, c: vec3f, p: vec3f) -> vec3f {
   let pl = length(pn);
   var at = X[r.ids.y].xyz;
   if (lift != 0.0 && pl > 0.0) { at += pn * (lift / pl); }
+  // a loose piece's vertex: off the sheet triangle it goes with, keeping its own normal
+  let fw = follow[r.ids.y];
+  let follows = fw.tri.x != 0xffffffffu;
+  if (follows) {
+    let a = X[fw.tri.x].xyz;
+    let eu = X[fw.tri.y].xyz - a;
+    let ev = X[fw.tri.z].xyz - a;
+    var tn = cross(eu, ev);
+    let fl = length(tn);
+    let ul = length(eu);
+    at = a + eu * bitcast<f32>(fw.tri.w) + ev * fw.w.x;
+    if (fl > 0.0 && ul > 0.0) {
+      tn = tn / fl;
+      let ft = eu / ul;
+      at += ft * fw.w.y + cross(tn, ft) * fw.w.z + tn * fw.w.w;
+    }
+  }
   let b = inv * (at - m[3].xyz);
   var n = inv * pn;
   let l = length(n);
   if (l > 0.0) { n = n * (select(F.sign, -F.sign, lift != 0.0) / l); }
   let o = r.ids.x * 8u;
   vb[o] = b.x; vb[o + 1u] = b.y; vb[o + 2u] = b.z;
-  vb[o + 3u] = n.x; vb[o + 4u] = n.y; vb[o + 5u] = n.z;
+  if (!follows) { vb[o + 3u] = n.x; vb[o + 4u] = n.y; vb[o + 5u] = n.z; }
   if (r.ids.z != 0u) {
     let q = r.ids.x * 5u;
     base[q] = b.x; base[q + 1u] = b.y; base[q + 2u] = b.z;
@@ -767,6 +785,20 @@ export class ClothGpu {
     }
     const rv = make("render vertices", rvU)
 
+    // a loose piece's particles: the sheet triangle each is drawn from, and where against it
+    const followData = new ArrayBuffer(P * 32)
+    {
+      const fu = new Uint32Array(followData)
+      const ff = new Float32Array(followData)
+      for (let p = 0; p < P; p++) {
+        fu[p * 8] = 0xffffffff
+        if (t.followTri[p * 3] < 0) continue
+        for (let k = 0; k < 3; k++) fu[p * 8 + k] = t.followTri[p * 3 + k]
+        for (let k = 0; k < 5; k++) ff[p * 8 + 3 + k] = t.followW[p * 5 + k]
+      }
+    }
+    const follow = make("followers", new Uint32Array(followData))
+
     // state
     const bodyPos = [make("body positions a", S * 16), make("body positions b", S * 16)]
     const bodyNor = [make("body normals a", S * 16), make("body normals b", S * 16)]
@@ -814,7 +846,7 @@ export class ClothGpu {
       const b = 1 - a
       // this frame writes side `a`; side `b` holds the last frame's
       const named = {
-        F: this.frameBuffer, U: stepBuffer, skin, bodyVert, topo, ps, cons, ptopo, rv,
+        F: this.frameBuffer, U: stepBuffer, skin, bodyVert, topo, ps, cons, ptopo, rv, follow,
         bodyPos: bodyPos[a], bodyNor: bodyNor[a], bodyPos0: bodyPos[b], bodyNor0: bodyNor[b],
         target1: target[a], target0: target[b],
         X, XA, V, pnor, planes: this.planesBuffer, vb: vertices, base: baseOrSpare,
