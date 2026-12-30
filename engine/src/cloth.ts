@@ -223,8 +223,8 @@ export class ClothSim {
             led.add(vertParticle[i])
           }
         }
-        rep.length = 0
-        rep.push(...kept)
+        rep.length = kept.length
+        for (let q = 0; q < kept.length; q++) rep[q] = kept[q]
       }
     }
     this.lift = lift
@@ -1347,15 +1347,14 @@ function outerLayer(
     const l = Math.hypot(nor[p * 3], nor[p * 3 + 1], nor[p * 3 + 2]) || 1
     for (let k = 0; k < 3; k++) nor[p * 3 + k] /= l
   }
-  // which way the triangles wind against the material's own normals: "behind" follows the normals
-  let wind = 0
-  for (let i = 0; i < verts.length; i++) {
-    const v = verts[i] * STRIDE
-    const q = vertParticle[i] * 3
-    wind += nor[q] * bind[v + 3] + nor[q + 1] * bind[v + 4] + nor[q + 2] * bind[v + 5]
+  // the garment's pieces: particles joined by edges
+  const piece = Int32Array.from({ length: P }, (_, p) => p)
+  const pieceOf = (p: number) => {
+    while (piece[p] !== p) p = piece[p] = piece[piece[p]]
+    return p
   }
-  const facingSign = wind < 0 ? -1 : 1
-  // each particle's nearest one behind it, facing the other way
+  for (const k of edges) piece[pieceOf(Math.floor(k / P))] = pieceOf(k % P)
+  // each particle's nearest one straight across from it, facing the other way
   const cell = (x: number, y: number, z: number) =>
     (Math.imul(Math.floor(x / THICK_REACH), 73856093) ^ Math.imul(Math.floor(y / THICK_REACH), 19349663) ^ Math.imul(Math.floor(z / THICK_REACH), 83492791)) | 0
   const grid = new Map<number, number[]>()
@@ -1365,7 +1364,7 @@ function outerLayer(
     if (!list) grid.set(k, (list = []))
     list.push(p)
   }
-  // `facing`: only one whose normal is opposite and that lies straight behind;
+  // `facing`: only one whose normal is opposite and that lies straight across;
   // without it, the nearest of `among` in reach
   const nearest = (p: number, facing: boolean, among?: (q: number) => boolean): number => {
     const x = pos[p * 3], y = pos[p * 3 + 1], z = pos[p * 3 + 2]
@@ -1381,38 +1380,56 @@ function outerLayer(
             const ex = pos[q * 3] - x, ey = pos[q * 3 + 1] - y, ez = pos[q * 3 + 2] - z
             const d2 = ex * ex + ey * ey + ez * ez
             if (d2 >= best || d2 < 1e-10) continue
+            if (among && !among(q)) continue
             if (facing) {
               if (nor[p * 3] * nor[q * 3] + nor[p * 3 + 1] * nor[q * 3 + 1] + nor[p * 3 + 2] * nor[q * 3 + 2] > -0.5) continue
-              const along = (ex * nor[p * 3] + ey * nor[p * 3 + 1] + ez * nor[p * 3 + 2]) * facingSign
-              if (along >= 0 || along * along < d2 * 0.8) continue
-            } else if (!among!(q)) continue
+              // across, on either side: which way a piece's triangles wind says nothing of in and out
+              const along = ex * nor[p * 3] + ey * nor[p * 3 + 1] + ez * nor[p * 3 + 2]
+              if (along * along < d2 * 0.8) continue
+            }
             best = d2
             found = q
           }
         }
     return found
   }
-  // a single sheet says so in a sample, and costs no more than that
-  {
-    const stride = Math.max(1, Math.floor(P / 1500))
-    let tried = 0
-    let hit = 0
-    for (let p = 0; p < P; p += stride) {
-      tried++
-      const q = nearest(p, true)
-      if (q >= 0 && nearest(q, true) === p) hit++
-    }
-    if (hit < tried * 0.7) return null
+  // Piece by piece (a garment's panels are thick, its stitching and trim are
+  // not): a piece is thick when most of a sample of it has a twin, and a piece
+  // that is not costs no more than its sample.
+  const members = new Map<number, number[]>()
+  for (let p = 0; p < P; p++) {
+    const r = pieceOf(p)
+    let list = members.get(r)
+    if (!list) members.set(r, (list = []))
+    list.push(p)
+  }
+  // a twin is of the same piece: stitching lying on a panel is not its other side
+  const twin = (p: number) => {
+    const r = pieceOf(p)
+    const same = (q: number) => pieceOf(q) === r
+    const q = nearest(p, true, same)
+    return q >= 0 && nearest(q, true, same) === p ? q : -1
   }
   const behind = new Int32Array(P).fill(-1)
-  for (let p = 0; p < P; p++) behind[p] = nearest(p, true)
-  let paired = 0
-  for (let p = 0; p < P; p++) {
-    if (behind[p] >= 0 && behind[behind[p]] === p) paired++
-    else behind[p] = -1
+  let any = false
+  for (const list of members.values()) {
+    if (list.length < 16) continue
+    const stride = Math.max(1, Math.floor(list.length / 300))
+    let tried = 0
+    let hit = 0
+    for (let i = 0; i < list.length; i += stride) {
+      tried++
+      if (twin(list[i]) >= 0) hit++
+    }
+    if (hit < tried * 0.7) continue
+    let paired = 0
+    for (const p of list) if ((behind[p] = twin(p)) >= 0) paired++
+    if (paired < list.length * 0.7) for (const p of list) behind[p] = -1
+    else any = true
   }
+  if (!any) return null
+  // a twin in a piece that is not thick is no twin
   for (let p = 0; p < P; p++) if (behind[p] >= 0 && behind[behind[p]] !== p) behind[p] = -1
-  if (paired < P * 0.7) return null
   // The sheets: particles joined by an edge whose twins are joined too (a hem's
   // edges cross between the sheets, and their twins are not).
   const adj: number[][] = Array.from({ length: P }, () => [])
