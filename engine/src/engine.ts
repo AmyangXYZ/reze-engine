@@ -214,6 +214,8 @@ import { STOCKINGS_GRAPH } from "./graph/presets/stockings"
 import { METAL_GRAPH } from "./graph/presets/metal"
 import { CLOTH_SMOOTH_GRAPH } from "./graph/presets/cloth_smooth"
 import { CLOTH_ROUGH_GRAPH } from "./graph/presets/cloth_rough"
+import { ClothSim, type ClothOptions } from "./cloth"
+import { ClothGpu } from "./cloth-gpu"
 import {
   MOTION_BLUR_UNIFORM_FLOATS,
   MOTION_BLUR_WGSL,
@@ -1261,6 +1263,12 @@ interface ModelInstance {
   textureCacheKeys: string[]
   /** Each material's own normal map (setMaterialNormalMap), by material name. */
   materialNormals: Map<string, GPUTexture>
+  /** Materials simulated as cloth (setCloth), by material name: each a compute
+   *  solver writing the vertex buffer, and the morph compute's base when the
+   *  model has one. `vertices` and `base` are those two as the model was bound,
+   *  for when a sheet stops; `dt` is the time since the sheets last stepped,
+   *  null when nothing has asked for a step. */
+  cloth?: { sims: Map<string, ClothGpu>; vertices: Float32Array<ArrayBuffer>; base: Float32Array<ArrayBuffer> | null; dt: number | null }
   vertexBuffer: GPUBuffer
   indexBuffer: GPUBuffer
   jointsBuffer: GPUBuffer
@@ -15454,6 +15462,8 @@ fn neutral(color: vec3f) -> vec3f {
         this.textureAlphaCache.delete(path)
       }
     }
+    for (const gpu of inst.cloth?.sims.values() ?? []) gpu.destroy()
+    inst.cloth = undefined
     for (const buf of inst.gpuBuffers) {
       buf.destroy()
     }
@@ -16909,6 +16919,97 @@ fn neutral(color: vec3f) -> vec3f {
   }
 
   /**
+   * Simulate one material of a model as cloth lying on its `colliders` (the
+   * names of the body's materials). The sheet starts where the skeleton has it.
+   * False when the model or a material is missing, or the material has no faces.
+   */
+  setCloth(modelName: string, material: string, colliders: readonly string[], options?: Partial<ClothOptions>): boolean {
+    const inst = this.modelInstances.get(modelName)
+    if (!inst) return false
+    const model = inst.model
+    const runs = new Map<string, [number, number]>()
+    let at = 0
+    for (const m of model.getMaterials()) {
+      runs.set(m.name, [at, m.vertexCount])
+      at += m.vertexCount
+    }
+    const cloth = runs.get(material)
+    if (!cloth || cloth[1] < 3) return false
+    const bodies: [number, number][] = []
+    for (const name of colliders) {
+      const run = runs.get(name)
+      if (run && name !== material) bodies.push(run)
+    }
+    const dynamicBones = new Set<number>()
+    for (const rb of model.getRigidbodies()) if (rb.type !== 0 && rb.boneIndex >= 0) dynamicBones.add(rb.boneIndex)
+    this.clearCloth(modelName, material)
+    const skinning = model.getSkinning()
+    const vertices = model.getVertices()
+    const sim = new ClothSim(
+      {
+        vertices,
+        indices: model.getIndices(),
+        cloth,
+        colliders: bodies,
+        joints: skinning.joints,
+        weights: skinning.weights,
+        dynamicBones,
+        parents: model.getSkeleton().bones.map((b) => b.parentIndex),
+      },
+      options,
+    )
+    if (!inst.cloth) {
+      let base: Float32Array<ArrayBuffer> | null = null
+      if (inst.gpuMorph) {
+        const V = vertices.length / 8
+        base = new Float32Array(V * 5)
+        for (let v = 0; v < V; v++) {
+          base[v * 5] = vertices[v * 8]
+          base[v * 5 + 1] = vertices[v * 8 + 1]
+          base[v * 5 + 2] = vertices[v * 8 + 2]
+          base[v * 5 + 3] = vertices[v * 8 + 6]
+          base[v * 5 + 4] = vertices[v * 8 + 7]
+        }
+      }
+      inst.cloth = { sims: new Map(), vertices: vertices.slice(), base, dt: null }
+    }
+    inst.cloth.sims.set(material, new ClothGpu(this.device, sim, inst.skinMatrixBuffer, inst.vertexBuffer, inst.gpuMorph?.baseBuf ?? null))
+    return true
+  }
+
+  /** Stop simulating a model's cloth: one material's, or all of it. Its vertices return to the skeleton. */
+  clearCloth(modelName: string, material?: string): void {
+    const inst = this.modelInstances.get(modelName)
+    if (!inst?.cloth) return
+    for (const [name, gpu] of [...inst.cloth.sims]) {
+      if (material !== undefined && name !== material) continue
+      gpu.sim.restore(inst.cloth.vertices, inst.cloth.base ?? undefined)
+      this.uploadCloth(inst, gpu.sim)
+      gpu.destroy()
+      inst.cloth.sims.delete(name)
+    }
+    if (inst.gpuMorph) inst.gpuMorph.dispatchNeeded = true
+    if (!inst.cloth.sims.size) inst.cloth = undefined
+  }
+
+  /** The cloth materials a model simulates, each with how its sheet is divided. */
+  getCloth(modelName: string): { material: string; particles: number; riding: number; driven: number; free: number }[] {
+    return [...(this.modelInstances.get(modelName)?.cloth?.sims ?? [])].map(([material, gpu]) => ({ material, ...gpu.info }))
+  }
+
+  /** A cloth's vertices to the GPU: the vertex buffer, and the morph compute's base. */
+  private uploadCloth(inst: ModelInstance, sim: ClothSim): void {
+    const c = inst.cloth
+    if (!c) return
+    for (let r = 0; r < sim.runs.length; r += 2) {
+      const first = sim.runs[r]
+      const count = sim.runs[r + 1]
+      this.device.queue.writeBuffer(inst.vertexBuffer, first * 32, c.vertices, first * 8, count * 8)
+      if (c.base && inst.gpuMorph) this.device.queue.writeBuffer(inst.gpuMorph.baseBuf, first * 20, c.base, first * 5, count * 5)
+    }
+  }
+
+  /**
    * Keep one model's cloth simulating while it is hidden.
    *
    * For scheduled visibility — a costume the scene swaps to, a double that
@@ -17160,6 +17261,11 @@ fn neutral(color: vec3f) -> vec3f {
       inst.physics.reset(inst.model.getWorldMatrices())
       inst.vertexBufferNeedsUpdate = true
     })
+    this.forEachInstance((inst) => {
+      if (!inst.cloth) return
+      for (const gpu of inst.cloth.sims.values()) gpu.reset()
+      inst.cloth.dt ??= 0
+    })
   }
 
   private forEachInstance(fn: (inst: ModelInstance) => void): void {
@@ -17310,6 +17416,11 @@ fn neutral(color: vec3f) -> vec3f {
         physicsMs += performance.now() - tPhys
       }
       if (inst.vertexBufferNeedsUpdate) this.updateVertexBuffer(inst)
+      // Cloth steps on the GPU when the frame is drawn (dispatchClothCompute), on
+      // the pose physics just finished, across the time gathered here.
+      if (inst.cloth && this.physicsEnabled && (inst.model.visible || inst.simulateWhileHidden)) {
+        inst.cloth.dt = (inst.cloth.dt ?? 0) + deltaTime
+      }
     }
     this.frameAnimMsRaw = animMs
     this.framePhysicsMsRaw = physicsMs
@@ -17349,6 +17460,19 @@ fn neutral(color: vec3f) -> vec3f {
   }
 
   // One compute pass covering every model whose morph weights changed this frame.
+  /**
+   * Step every model's cloth that an update asked for. Ahead of the morph
+   * compute, whose base the sheets write, and of every pass that draws them.
+   */
+  private dispatchClothCompute(encoder: GPUCommandEncoder): void {
+    for (const inst of this.modelInstances.values()) {
+      const c = inst.cloth
+      if (!c || c.dt === null) continue
+      for (const gpu of c.sims.values()) gpu.encode(encoder, c.dt)
+      c.dt = null
+    }
+  }
+
   private dispatchMorphCompute(encoder: GPUCommandEncoder): void {
     let pass: GPUComputePassEncoder | null = null
     for (const inst of this.modelInstances.values()) {
@@ -21190,6 +21314,7 @@ fn neutral(color: vec3f) -> vec3f {
 
     // GPU vertex morphs: write morphed positions into vertex buffers before any pass reads
     // them. WebGPU inserts the storage→vertex barrier between this pass and the render passes.
+    if (hasModels) this.dispatchClothCompute(encoder)
     if (hasModels) this.dispatchMorphCompute(encoder)
 
     // Frustum cull into indirect arguments. After the camera and shadow matrices

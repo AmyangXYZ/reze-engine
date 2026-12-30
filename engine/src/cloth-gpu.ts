@@ -1,0 +1,902 @@
+// The cloth solver on the GPU: ClothSim's frame as compute passes, the sheet
+// never leaving the device. ClothSim builds the tables (particles, constraints,
+// the body's surface, each particle's binding and drive); this runs them.
+//
+// A frame, all in one compute pass:
+//   body      the collider's welded vertices where the skin matrices put them
+//   bodyNor   their normals
+//   place     each particle's place on the body or under its own bones
+//   carry     a reset, a cut or a frame too long: the sheet goes with its places
+//   planes    the point of the body's surface nearest each free particle
+//   N times   predict (damping, gravity, drive, freedom, collision)
+//             relax   the stretch and bend constraints, K Jacobi sweeps
+//             finish  (collision, velocity)
+//   normals   the sheet's own
+//   write     positions and normals into the model's vertex buffer in bind
+//             space, so the skinning that draws it lands where it simulated
+//
+// Constraints relax by Jacobi sweeps, each particle gathering its own
+// corrections, where the CPU solver walks them in order: the same cloth, summed
+// in parallel.
+
+import { ClothSim, DEEP, JUMP, MARKS, MAX_DT, MAX_STEPS, REACH, VEL_DAMP } from "./cloth"
+
+/** Jacobi sweeps a substep, and how far each one moves a particle along its summed correction. */
+
+const FRAME_WGSL = /* wgsl */ `
+struct Frame {
+  S: u32, P: u32, R: u32, flags: u32,
+  vtList: u32, bTris: u32, conList: u32, ptList: u32,
+  pTris: u32, frame: u32, N: u32, marks: u32,
+  A: u32, h: f32, gh: f32, thick: f32,
+  friction: f32, follow: f32, damping: f32, stretchW: f32,
+  bendW: f32, slack: f32, omega: f32, sign: f32,
+  collide: f32, velDamp: f32, reach2: f32, deep: f32,
+  live: u32, pad1: u32, pad2: u32, pad3: u32,
+}
+struct Particle {
+  pos: vec4f,      // bind position; w: freedom, 0 rides its place
+  joints: vec4u,
+  weights: vec4f,
+  bindW: vec4f,    // weights on its triangle of the body; w: drive
+  bindOff: vec4f,  // offset in that triangle's frame; w: drive a substep
+  misc: vec4u,     // triangle (offset into the body's), rest-nearest body vertex, edge count as f32 bits
+}
+struct Plane {
+  ap: vec4f, an: vec4f,   // last pose
+  bp: vec4f, bn: vec4f,   // this pose; bp.w: 1 when there is one
+  near: vec4u,
+}
+const NONE = 0xffffffffu;
+`
+
+const SKIN_WGSL = /* wgsl */ `
+fn skinPos(pos: vec3f, j: vec4u, w: vec4f) -> vec3f {
+  var r = vec3f(0.0);
+  for (var k = 0u; k < 4u; k++) {
+    if (w[k] > 0.0) { r += (skin[j[k]] * vec4f(pos, 1.0)).xyz * w[k]; }
+  }
+  return r;
+}
+`
+
+const COLLIDE_WGSL = /* wgsl */ `
+fn collide(xin: vec3f, prev: vec3f, pl: Plane, u: f32) -> vec3f {
+  if (F.collide <= 0.0 || pl.bp.w == 0.0) { return xin; }
+  var pp = pl.bp.xyz;
+  var n = pl.bn.xyz;
+  var pv = vec3f(0.0);
+  var fr = 0.0;
+  if ((F.flags & 4u) != 0u) {
+    pp = mix(pl.ap.xyz, pl.bp.xyz, u);
+    n = mix(pl.an.xyz, pl.bn.xyz, u);
+    let l = length(n);
+    if (l > 0.0) { n = n / l; }
+    pv = (pl.bp.xyz - pl.ap.xyz) / f32(F.N);
+    fr = F.friction;
+  }
+  let d = dot(xin - pp, n);
+  if (d >= F.thick || d <= -F.deep) { return xin; }
+  var x = xin + n * (F.thick - d);
+  if (fr > 0.0) {
+    var r = x - prev - pv;
+    r -= n * dot(r, n);
+    x -= r * fr;
+  }
+  return x;
+}
+`
+
+const MAIN = (body: string) => /* wgsl */ `
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let i = gid.x;
+${body}
+}
+`
+
+// Over the particles that are simulated: those that ride the body are placed
+// once a frame, and cost a step nothing.
+const MAIN_ACTIVE = (body: string) => /* wgsl */ `
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  if (gid.x >= F.A) { return; }
+  let i = cons[F.live + gid.x];
+${body}
+}
+`
+
+type Kind = "uniform" | "step" | "ro" | "rw"
+type Pass = { name: string; bindings: [Kind, string, string][]; code: string }
+
+const PASSES: Pass[] = [
+  {
+    name: "body",
+    bindings: [
+      ["uniform", "F", "Frame"],
+      ["ro", "skin", "array<mat4x4f>"],
+      ["ro", "bodyVert", "array<BodyVert>"],
+      ["rw", "bodyPos", "array<vec4f>"],
+    ],
+    code:
+      `struct BodyVert { pos: vec4f, joints: vec4u, weights: vec4f }\n` +
+      SKIN_WGSL +
+      MAIN(`
+  if (i >= F.S) { return; }
+  let b = bodyVert[i];
+  bodyPos[i] = vec4f(skinPos(b.pos.xyz, b.joints, b.weights), 1.0);`),
+  },
+  {
+    name: "bodyNor",
+    bindings: [
+      ["uniform", "F", "Frame"],
+      ["ro", "topo", "array<u32>"],
+      ["ro", "bodyPos", "array<vec4f>"],
+      ["rw", "bodyNor", "array<vec4f>"],
+    ],
+    code: MAIN(`
+  if (i >= F.S) { return; }
+  var n = vec3f(0.0);
+  let j1 = topo[i + 1u];
+  for (var j = topo[i]; j < j1; j++) {
+    let t = F.bTris + topo[F.vtList + j];
+    let a = bodyPos[topo[t]].xyz;
+    n += cross(bodyPos[topo[t + 1u]].xyz - a, bodyPos[topo[t + 2u]].xyz - a);
+  }
+  let l = length(n);
+  if (l > 0.0) { n = n / l; }
+  bodyNor[i] = vec4f(n, 0.0);`),
+  },
+  {
+    name: "place",
+    bindings: [
+      ["uniform", "F", "Frame"],
+      ["ro", "skin", "array<mat4x4f>"],
+      ["ro", "ps", "array<Particle>"],
+      ["ro", "topo", "array<u32>"],
+      ["ro", "bodyPos", "array<vec4f>"],
+      ["ro", "bodyNor", "array<vec4f>"],
+      ["rw", "target1", "array<vec4f>"],
+    ],
+    code:
+      SKIN_WGSL +
+      /* wgsl */ `
+fn surfacePoint(tri: u32, w: vec3f, off: vec3f) -> vec3f {
+  let ia = topo[F.bTris + tri];
+  let ib = topo[F.bTris + tri + 1u];
+  let ic = topo[F.bTris + tri + 2u];
+  let pa = bodyPos[ia].xyz;
+  let pb = bodyPos[ib].xyz;
+  let pc = bodyPos[ic].xyz;
+  var n = bodyNor[ia].xyz * w.x + bodyNor[ib].xyz * w.y + bodyNor[ic].xyz * w.z;
+  var l = length(n);
+  if (l > 0.0) { n = n / l; }
+  var t = pb - pa;
+  t -= n * dot(t, n);
+  l = length(t);
+  if (l > 0.0) { t = t / l; }
+  let c = cross(n, t);
+  return pa * w.x + pb * w.y + pc * w.z + n * off.x + t * off.y + c * off.z;
+}
+` +
+      MAIN(`
+  if (i >= F.P) { return; }
+  let s = ps[i];
+  let k = s.bindW.w;
+  let bound = s.misc.x != NONE;
+  var o = vec3f(0.0);
+  if (k < 0.999 || !bound) { o = skinPos(s.pos.xyz, s.joints, s.weights); }
+  if (k > 0.001 && bound) {
+    let q = surfacePoint(s.misc.x, s.bindW.xyz, s.bindOff.xyz);
+    if (k >= 0.999) { o = q; } else { o = mix(o, q, k); }
+  }
+  target1[i] = vec4f(o, 1.0);`),
+  },
+  {
+    name: "carry",
+    bindings: [
+      ["uniform", "F", "Frame"],
+      ["ro", "target0", "array<vec4f>"],
+      ["ro", "target1", "array<vec4f>"],
+      ["rw", "X", "array<vec4f>"],
+      ["rw", "V", "array<vec4f>"],
+      ["ro", "ps", "array<Particle>"],
+    ],
+    code: MAIN(`
+  if (i >= F.P) { return; }
+  let t1 = target1[i].xyz;
+  let d = t1 - target0[i].xyz;
+  let far = max(abs(d.x), max(abs(d.y), abs(d.z))) > ${JUMP};
+  if ((F.flags & 1u) != 0u || far) {
+    X[i] = vec4f(t1, 1.0);
+    V[i] = vec4f(0.0);
+    return;
+  }
+  // a particle that rides the body is where its place is, moving as it moves
+  if (ps[i].pos.w == 0.0) {
+    X[i] = vec4f(t1, 1.0);
+    V[i] = vec4f(select(d / (F.h * f32(F.N)), vec3f(0.0), (F.flags & 2u) != 0u), 0.0);
+    return;
+  }
+  if ((F.flags & 2u) != 0u) { X[i] = vec4f(X[i].xyz + d, 1.0); }`),
+  },
+  {
+    name: "planes",
+    bindings: [
+      ["uniform", "F", "Frame"],
+      ["ro", "ps", "array<Particle>"],
+      ["ro", "topo", "array<u32>"],
+      ["ro", "bodyPos", "array<vec4f>"],
+      ["ro", "bodyNor", "array<vec4f>"],
+      ["ro", "bodyPos0", "array<vec4f>"],
+      ["ro", "bodyNor0", "array<vec4f>"],
+      ["ro", "X", "array<vec4f>"],
+      ["rw", "planes", "array<Plane>"],
+    ],
+    code:
+      /* wgsl */ `
+fn dist2(v: u32, p: vec3f) -> f32 {
+  let d = bodyPos[v].xyz - p;
+  return dot(d, d);
+}
+struct Walk { v: u32, d: f32 }
+// From a body vertex to the one nearest the point, along the surface.
+fn walk(start: u32, p: vec3f) -> Walk {
+  var cur = start;
+  var best = dist2(cur, p);
+  for (var s = 0; s < 24; s++) {
+    var next = cur;
+    let j1 = topo[cur + 1u];
+    for (var j = topo[cur]; j < j1; j++) {
+      let t = F.bTris + topo[F.vtList + j];
+      for (var e = 0u; e < 3u; e++) {
+        let v = topo[t + e];
+        if (v == cur) { continue; }
+        let d = dist2(v, p);
+        if (d < best) { best = d; next = v; }
+      }
+    }
+    if (next == cur) { break; }
+    cur = next;
+  }
+  return Walk(cur, best);
+}
+// Closest point of triangle abc to p, as weights (Ericson).
+fn closest(a: vec3f, b: vec3f, c: vec3f, p: vec3f) -> vec3f {
+  let ab = b - a;
+  let ac = c - a;
+  let ap = p - a;
+  let d1 = dot(ab, ap);
+  let d2 = dot(ac, ap);
+  if (d1 <= 0.0 && d2 <= 0.0) { return vec3f(1.0, 0.0, 0.0); }
+  let bp = p - b;
+  let d3 = dot(ab, bp);
+  let d4 = dot(ac, bp);
+  if (d3 >= 0.0 && d4 <= d3) { return vec3f(0.0, 1.0, 0.0); }
+  let vc = d1 * d4 - d3 * d2;
+  if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) { let v = d1 / (d1 - d3); return vec3f(1.0 - v, v, 0.0); }
+  let cp = p - c;
+  let d5 = dot(ab, cp);
+  let d6 = dot(ac, cp);
+  if (d6 >= 0.0 && d5 <= d6) { return vec3f(0.0, 0.0, 1.0); }
+  let vb = d5 * d2 - d1 * d6;
+  if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) { let w = d2 / (d2 - d6); return vec3f(1.0 - w, 0.0, w); }
+  let va = d3 * d6 - d5 * d4;
+  if (va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0) { let w = (d4 - d3) / (d4 - d3 + (d5 - d6)); return vec3f(0.0, 1.0 - w, w); }
+  let den = 1.0 / (va + vb + vc);
+  let v = vb * den;
+  let w = vc * den;
+  return vec3f(1.0 - v - w, v, w);
+}
+` +
+      MAIN(`
+  if (i >= F.P) { return; }
+  let s = ps[i];
+  // a particle that rides the surface never meets it
+  if (s.pos.w == 0.0) { planes[i].bp.w = 0.0; return; }
+  let p = X[i].xyz;
+  // from where it was last frame, and from the nearest mark: the nearer
+  // wins, so a particle caught on the wrong limb finds the right one
+  var w = walk(planes[i].near.x, p);
+  var mark = 0u;
+  var md = 1e30;
+  for (var m = 0u; m < ${MARKS}u; m++) {
+    let v = topo[F.marks + m];
+    let d = dist2(v, p);
+    if (d < md) { md = d; mark = v; }
+  }
+  let alt = walk(mark, p);
+  if (alt.d < w.d) { w = alt; }
+  planes[i].near.x = w.v;
+  if (w.d > F.reach2) { planes[i].bp.w = 0.0; return; }
+  var best = 1e30;
+  var bt = NONE;
+  var bw = vec3f(0.0);
+  let j1 = topo[w.v + 1u];
+  for (var j = topo[w.v]; j < j1; j++) {
+    let t = F.bTris + topo[F.vtList + j];
+    let a = bodyPos[topo[t]].xyz;
+    let b = bodyPos[topo[t + 1u]].xyz;
+    let c = bodyPos[topo[t + 2u]].xyz;
+    let o = closest(a, b, c, p);
+    let q = a * o.x + b * o.y + c * o.z - p;
+    let d = dot(q, q);
+    if (d < best) { best = d; bt = t; bw = o; }
+  }
+  if (bt == NONE) { planes[i].bp.w = 0.0; return; }
+  let ia = topo[bt];
+  let ib = topo[bt + 1u];
+  let ic = topo[bt + 2u];
+  var n = bodyNor[ia].xyz * bw.x + bodyNor[ib].xyz * bw.y + bodyNor[ic].xyz * bw.z;
+  var l = length(n);
+  if (l > 0.0) { n = n / l; }
+  planes[i].bp = vec4f(bodyPos[ia].xyz * bw.x + bodyPos[ib].xyz * bw.y + bodyPos[ic].xyz * bw.z, 1.0);
+  planes[i].bn = vec4f(n, 0.0);
+  n = bodyNor0[ia].xyz * bw.x + bodyNor0[ib].xyz * bw.y + bodyNor0[ic].xyz * bw.z;
+  l = length(n);
+  if (l > 0.0) { n = n / l; }
+  planes[i].ap = vec4f(bodyPos0[ia].xyz * bw.x + bodyPos0[ib].xyz * bw.y + bodyPos0[ic].xyz * bw.z, 1.0);
+  planes[i].an = vec4f(n, 0.0);`),
+  },
+  {
+    name: "predict",
+    bindings: [
+      ["uniform", "F", "Frame"],
+      ["step", "U", "Step"],
+      ["ro", "ps", "array<Particle>"],
+      ["ro", "cons", "array<u32>"],
+      ["ro", "V", "array<vec4f>"],
+      ["ro", "X", "array<vec4f>"],
+      ["rw", "XA", "array<vec4f>"],
+      ["ro", "target0", "array<vec4f>"],
+      ["ro", "target1", "array<vec4f>"],
+      ["ro", "planes", "array<Plane>"],
+    ],
+    code:
+      COLLIDE_WGSL +
+      MAIN_ACTIVE(`
+  let s = ps[i];
+  let md = s.pos.w;
+  let tg = mix(target0[i].xyz, target1[i].xyz, (U.at / f32(F.N)));
+  var v = V[i].xyz;
+  // the sheet's own damping: neighbours settle toward one velocity
+  if (F.damping > 0.0) {
+    var acc = vec3f(0.0);
+    let j1 = cons[i + 1u];
+    for (var j = cons[i]; j < j1; j++) {
+      let e = F.conList + j * 3u;
+      if (cons[e + 2u] != 1u) { acc += V[cons[e]].xyz - v; }
+    }
+    v += acc * (F.damping / max(bitcast<f32>(s.misc.z), 1.0));
+  }
+  v.y += F.gh;
+  let prev = X[i].xyz;
+  var x = prev + v * F.h;
+  // toward where the skeleton puts it, by its drive, and no further from it than its freedom
+  x += (tg - x) * s.bindOff.w;
+  let d = x - tg;
+  let d2 = dot(d, d);
+  if (d2 > md * md) { x = tg + d * (md / sqrt(d2)); }
+  XA[i] = vec4f(collide(x, prev, planes[i], (U.at / f32(F.N))), 1.0);`),
+  },
+  {
+    // One batch of constraints that share no simulated particle, each solved
+    // in place: after every batch of a step, each constraint has been met once
+    // against its neighbours' newest positions.
+    name: "relax",
+    bindings: [
+      ["uniform", "F", "Frame"],
+      ["step", "U", "Step"],
+      ["step", "K", "Batch"],
+      ["ro", "ps", "array<Particle>"],
+      ["ro", "batches", "array<u32>"],
+      ["rw", "XA", "array<vec4f>"],
+      ["ro", "target0", "array<vec4f>"],
+      ["ro", "target1", "array<vec4f>"],
+    ],
+    code: MAIN(`
+  if (i >= K.count) { return; }
+  let e = (K.base + i) * 4u;
+  let a = batches[e];
+  let b = batches[e + 1u];
+  let pa = ps[a];
+  let pb = ps[b];
+  // an end that rides the body is at its place for this step, and stays there
+  let wa = select(1.0, 0.0, pa.pos.w == 0.0);
+  let wb = select(1.0, 0.0, pb.pos.w == 0.0);
+  var xa = XA[a].xyz;
+  var xb = XA[b].xyz;
+  if (wa == 0.0) { xa = mix(target0[a].xyz, target1[a].xyz, U.at / f32(F.N)); }
+  if (wb == 0.0) { xb = mix(target0[b].xyz, target1[b].xyz, U.at / f32(F.N)); }
+  let dv = xb - xa;
+  let d = length(dv);
+  if (d < 1e-9) { return; }
+  var lam = (d - bitcast<f32>(batches[e + 2u])) / (wa + wb + select(F.stretchW, F.bendW, batches[e + 3u] == 1u)) / d;
+  // Cloth that hugs the body is worn stretched over it: squeezed, it slackens
+  // where loose cloth would buckle into a fold.
+  if (lam < 0.0) { lam *= 1.0 - F.slack * max(pa.bindW.w, pb.bindW.w); }
+  if (wa > 0.0) { XA[a] = vec4f(xa + dv * lam, 1.0); }
+  if (wb > 0.0) { XA[b] = vec4f(xb - dv * lam, 1.0); }`),
+  },
+  {
+    name: "finish",
+    bindings: [
+      ["uniform", "F", "Frame"],
+      ["step", "U", "Step"],
+      ["ro", "ps", "array<Particle>"],
+      ["ro", "Xin", "array<vec4f>"],
+      ["rw", "X", "array<vec4f>"],
+      ["rw", "V", "array<vec4f>"],
+      ["ro", "target0", "array<vec4f>"],
+      ["ro", "target1", "array<vec4f>"],
+      ["ro", "planes", "array<Plane>"],
+      ["ro", "cons", "array<u32>"],
+    ],
+    code:
+      COLLIDE_WGSL +
+      MAIN_ACTIVE(`
+  let prev = X[i].xyz;
+  let x = collide(Xin[i].xyz, prev, planes[i], (U.at / f32(F.N)));
+  let vt = (target1[i].xyz - target0[i].xyz) / (F.h * f32(F.N));
+  X[i] = vec4f(x, 1.0);
+  V[i] = vec4f(vt + ((x - prev) / F.h * F.velDamp - vt) * F.follow, 0.0);`),
+  },
+  {
+    name: "normals",
+    bindings: [
+      ["uniform", "F", "Frame"],
+      ["ro", "ptopo", "array<u32>"],
+      ["ro", "X", "array<vec4f>"],
+      ["rw", "pnor", "array<vec4f>"],
+    ],
+    code: MAIN(`
+  if (i >= F.P) { return; }
+  var n = vec3f(0.0);
+  let j1 = ptopo[i + 1u];
+  for (var j = ptopo[i]; j < j1; j++) {
+    let t = F.pTris + ptopo[F.ptList + j];
+    let a = X[ptopo[t]].xyz;
+    n += cross(X[ptopo[t + 1u]].xyz - a, X[ptopo[t + 2u]].xyz - a);
+  }
+  pnor[i] = vec4f(n, 0.0);`),
+  },
+  {
+    name: "write",
+    bindings: [
+      ["uniform", "F", "Frame"],
+      ["ro", "skin", "array<mat4x4f>"],
+      ["ro", "rv", "array<RenderVert>"],
+      ["ro", "X", "array<vec4f>"],
+      ["ro", "pnor", "array<vec4f>"],
+      ["rw", "vb", "array<f32>"],
+      ["rw", "base", "array<f32>"],
+    ],
+    code:
+      `struct RenderVert { ids: vec4u, joints: vec4u, weights: vec4f }\n` +
+      MAIN(`
+  if (i >= F.R) { return; }
+  let r = rv[i];
+  // the vertex's skin blend, and through its inverse the sheet in bind space
+  var m = mat4x4f(vec4f(0.0), vec4f(0.0), vec4f(0.0), vec4f(0.0));
+  for (var k = 0u; k < 4u; k++) {
+    if (r.weights[k] > 0.0) { m += skin[r.joints[k]] * r.weights[k]; }
+  }
+  let c0 = m[0].xyz;
+  let c1 = m[1].xyz;
+  let c2 = m[2].xyz;
+  let det = dot(c0, cross(c1, c2));
+  if (abs(det) < 1e-12) { return; }
+  let inv = transpose(mat3x3f(cross(c1, c2), cross(c2, c0), cross(c0, c1))) * (1.0 / det);
+  let b = inv * (X[r.ids.y].xyz - m[3].xyz);
+  var n = inv * pnor[r.ids.y].xyz;
+  let l = length(n);
+  if (l > 0.0) { n = n * (F.sign / l); }
+  let o = r.ids.x * 8u;
+  vb[o] = b.x; vb[o + 1u] = b.y; vb[o + 2u] = b.z;
+  vb[o + 3u] = n.x; vb[o + 4u] = n.y; vb[o + 5u] = n.z;
+  if (r.ids.z != 0u) {
+    let q = r.ids.x * 5u;
+    base[q] = b.x; base[q + 1u] = b.y; base[q + 2u] = b.z;
+  }`),
+  },
+]
+
+function passSource(pass: Pass): string {
+  let decl = ""
+  pass.bindings.forEach(([kind, name, type], i) => {
+    const how = kind === "uniform" || kind === "step" ? "uniform" : kind === "ro" ? "storage, read" : "storage, read_write"
+    decl += `@group(0) @binding(${i}) var<${how}> ${name}: ${type};\n`
+  })
+  return FRAME_WGSL + `struct Step { at: f32, a: f32, b: f32, c: f32 }\nstruct Batch { base: u32, count: u32, p0: u32, p1: u32 }\n` + decl + pass.code
+}
+
+const FRAME_WORDS = 32
+const STEP_STRIDE = 256
+
+/** The pipelines, made once a device. */
+type Programs = Map<string, { pipeline: GPUComputePipeline; layout: GPUBindGroupLayout }>
+const programs = new WeakMap<GPUDevice, Programs>()
+
+function programsOf(device: GPUDevice): Programs {
+  let made = programs.get(device)
+  if (made) return made
+  made = new Map()
+  for (const pass of PASSES) {
+    const layout = device.createBindGroupLayout({
+      label: `cloth ${pass.name}`,
+      entries: pass.bindings.map(([kind], binding) => ({
+        binding,
+        visibility: GPUShaderStage.COMPUTE,
+        buffer:
+          kind === "uniform"
+            ? { type: "uniform" as const }
+            : kind === "step"
+              ? { type: "uniform" as const, hasDynamicOffset: true, minBindingSize: 16 }
+              : { type: kind === "ro" ? ("read-only-storage" as const) : ("storage" as const) },
+      })),
+    })
+    const pipeline = device.createComputePipeline({
+      label: `cloth ${pass.name}`,
+      layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
+      compute: { module: device.createShaderModule({ label: `cloth ${pass.name}`, code: passSource(pass) }), entryPoint: "main" },
+    })
+    made.set(pass.name, { pipeline, layout })
+  }
+  programs.set(device, made)
+  return made
+}
+
+/** The WGSL of every pass, by name: what a test compiles. */
+export function clothPassSources(): Record<string, string> {
+  return Object.fromEntries(PASSES.map((p) => [p.name, passSource(p)]))
+}
+
+/** Rows of `start[i]..start[i+1]` into `list`, from pairs (row, value). */
+function rows(count: number, pairs: number[], width: number): { start: Uint32Array; list: Uint32Array } {
+  const start = new Uint32Array(count + 1)
+  const stride = width + 1
+  for (let i = 0; i < pairs.length; i += stride) start[pairs[i] + 1]++
+  for (let i = 0; i < count; i++) start[i + 1] += start[i]
+  const at = start.slice(0, count)
+  const list = new Uint32Array((pairs.length / stride) * width)
+  for (let i = 0; i < pairs.length; i += stride) {
+    const o = at[pairs[i]]++ * width
+    for (let k = 0; k < width; k++) list[o + k] = pairs[i + 1 + k]
+  }
+  return { start, list }
+}
+
+export class ClothGpu {
+  private readonly device: GPUDevice
+  /** The sheet as built: its tables, its options and what it writes. */
+  readonly sim: ClothSim
+  private readonly buffers: GPUBuffer[] = []
+  private readonly frameBuffer: GPUBuffer
+  private readonly frameData = new ArrayBuffer(FRAME_WORDS * 4)
+  private readonly frameU32 = new Uint32Array(this.frameData)
+  private readonly frameF32 = new Float32Array(this.frameData)
+  private readonly planesBuffer: GPUBuffer
+  private readonly planesRest: Uint32Array<ArrayBuffer>
+  /** The sheet's positions, one vec4 a particle: what a test reads back. */
+  readonly positions: GPUBuffer
+  /** Bind groups by pass, for each parity of the frame's ping-pong. */
+  private readonly groups: Record<string, GPUBindGroup>[] = []
+  private readonly relaxGroups: GPUBindGroup[] = []
+  /** How many constraints each batch holds. */
+  private readonly batchCounts: number[] = []
+  /** How many particles are simulated. */
+  private readonly active: number
+  private readonly substeps: number
+  private readonly counts: { S: number; P: number; R: number }
+  private parity = 0
+  private frame = 0
+  private started = false
+  private clock = 0
+  private havePrevBody = false
+
+  /**
+   * `skin` is the model's skin matrices (array<mat4x4f>), `vertices` its vertex
+   * buffer (8 floats a vertex) and `base` its morph base (5 floats a vertex)
+   * when it has one: all three need STORAGE usage.
+   */
+  constructor(device: GPUDevice, sim: ClothSim, skin: GPUBuffer, vertices: GPUBuffer, base: GPUBuffer | null) {
+    this.device = device
+    this.sim = sim
+    const t = sim.tables
+    const o = sim.options
+    const P = sim.particleCount
+    const S = t.cRep.length
+    const R = t.verts.length
+    const N = Math.max(1, Math.round(o.substeps))
+    this.substeps = N
+    this.counts = { S, P, R }
+
+    const make = (label: string, data: ArrayBufferView<ArrayBuffer> | number, usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST) => {
+      const size = typeof data === "number" ? data : data.byteLength
+      const buffer = device.createBuffer({ label: `cloth ${label}`, size: Math.max(16, Math.ceil(size / 4) * 4), usage })
+      if (typeof data !== "number") device.queue.writeBuffer(buffer, 0, data)
+      this.buffers.push(buffer)
+      return buffer
+    }
+    const skinOf = (v: number, f32: Float32Array, u32: Uint32Array, at: number) => {
+      for (let k = 0; k < 4; k++) {
+        u32[at + k] = t.joints[v * 4 + k]
+        f32[at + 4 + k] = t.weights[v * 4 + k] / 255
+      }
+    }
+
+    // the body: its welded vertices, and vertex → triangles → corners
+    const bodyData = new ArrayBuffer(S * 48)
+    const bodyF = new Float32Array(bodyData)
+    const bodyU = new Uint32Array(bodyData)
+    for (let i = 0; i < S; i++) {
+      const v = t.cRep[i]
+      for (let k = 0; k < 3; k++) bodyF[i * 12 + k] = t.bind[v * 8 + k]
+      bodyF[i * 12 + 3] = 1
+      skinOf(v, bodyF, bodyU, i * 12 + 4)
+    }
+    const bodyVert = make("body vertices", bodyU)
+    const vtList = S + 1
+    const bTris = vtList + t.vtList.length
+    const marks = bTris + t.cTris.length
+    const topoData = new Uint32Array(marks + MARKS)
+    topoData.set(t.marks, marks)
+    topoData.set(t.vtStart, 0)
+    topoData.set(t.vtList, vtList)
+    topoData.set(t.cTris, bTris)
+    const topo = make("body topology", topoData)
+
+    // the particles
+    const psData = new ArrayBuffer(P * 96)
+    const psF = new Float32Array(psData)
+    const psU = new Uint32Array(psData)
+    for (let p = 0; p < P; p++) {
+      const a = p * 24
+      const v = t.rep[p]
+      for (let k = 0; k < 3; k++) {
+        psF[a + k] = t.bind[v * 8 + k]
+        psF[a + 12 + k] = t.bindW[p * 3 + k]
+        psF[a + 16 + k] = t.bindOff[p * 3 + k]
+      }
+      psF[a + 3] = t.maxDist[p]
+      skinOf(v, psF, psU, a + 4)
+      psF[a + 15] = t.drive[p]
+      psF[a + 19] = 1 - Math.pow(1 - t.drive[p], 1 / N)
+      psU[a + 20] = t.bindTri[p] < 0 ? 0xffffffff : t.bindTri[p]
+      psU[a + 21] = t.near0[p]
+      psF[a + 22] = t.adjCount[p]
+    }
+    const ps = make("particles", psU)
+
+    // each particle's constraints and edges: the other end, the rest length, the
+    // kind (0 stretch, 1 bend, 2 an edge between two that ride, for damping only)
+    const lenBits = new Float32Array(1)
+    const lenWord = new Uint32Array(lenBits.buffer)
+    const pairs: number[] = []
+    const held = new Set<string>()
+    for (let c = 0; c < t.conA.length; c++) {
+      const a = t.conA[c]
+      const b = t.conB[c]
+      const kind = c < t.stretchCount ? 0 : 1
+      lenBits[0] = t.conLen[c]
+      pairs.push(a, b, lenWord[0], kind, b, a, lenWord[0], kind)
+      if (kind === 0) held.add(a < b ? `${a},${b}` : `${b},${a}`)
+    }
+    for (let c = 0; c < t.edgeA.length; c++) {
+      const a = t.edgeA[c]
+      const b = t.edgeB[c]
+      if (held.has(a < b ? `${a},${b}` : `${b},${a}`)) continue
+      pairs.push(a, b, 0, 2, b, a, 0, 2)
+    }
+    // The constraints in batches that share no simulated particle (a greedy
+    // colouring), so a batch is solved at once, in place.
+    const usedLo = new Uint32Array(P)
+    const usedHi = new Uint32Array(P)
+    const byBatch: number[][] = []
+    for (let c = 0; c < t.conA.length; c++) {
+      const a = t.conA[c]
+      const b = t.conB[c]
+      const la = t.maxDist[a] !== 0
+      const lb = t.maxDist[b] !== 0
+      if (!la && !lb) continue
+      const lo = ((la ? usedLo[a] : 0) | (lb ? usedLo[b] : 0)) >>> 0
+      const hi = ((la ? usedHi[a] : 0) | (lb ? usedHi[b] : 0)) >>> 0
+      let k = lo !== 0xffffffff ? Math.clz32(~lo & (lo + 1)) ^ 31 : 32 + (Math.clz32(~hi & (hi + 1)) ^ 31)
+      if (k > 63) k = 63
+      if (k < 32) {
+        if (la) usedLo[a] |= 1 << k
+        if (lb) usedLo[b] |= 1 << k
+      } else {
+        if (la) usedHi[a] |= 1 << (k - 32)
+        if (lb) usedHi[b] |= 1 << (k - 32)
+      }
+      lenBits[0] = t.conLen[c]
+      ;(byBatch[k] ??= []).push(a, b, lenWord[0], c < t.stretchCount ? 0 : 1)
+    }
+    const batchList: number[] = []
+    const batchData = new Uint32Array(Math.max(byBatch.length, 1) * (STEP_STRIDE / 4))
+    for (let k = 0; k < byBatch.length; k++) {
+      const rowsOf = byBatch[k] ?? []
+      batchData[k * (STEP_STRIDE / 4)] = batchList.length / 4
+      batchData[k * (STEP_STRIDE / 4) + 1] = rowsOf.length / 4
+      this.batchCounts.push(rowsOf.length / 4)
+      for (const v of rowsOf) batchList.push(v)
+    }
+    const batches = make("constraint batches", new Uint32Array(batchList.length ? batchList : [0, 0, 0, 0]))
+    const batchBuffer = make("batch ranges", batchData, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST)
+    const con = rows(P, pairs, 3)
+    // then the particles that are simulated
+    const active: number[] = []
+    for (let p = 0; p < P; p++) if (t.maxDist[p] !== 0) active.push(p)
+    this.active = active.length
+    const activeAt = P + 1 + con.list.length
+    const consData = new Uint32Array(activeAt + Math.max(active.length, 1))
+    consData.set(con.start, 0)
+    consData.set(con.list, P + 1)
+    consData.set(active, activeAt)
+    const cons = make("constraints", consData)
+
+    // each particle's triangles of the sheet, for its normal
+    const triPairs: number[] = []
+    for (let i = 0; i < t.tris.length; i += 3) for (let e = 0; e < 3; e++) triPairs.push(t.tris[i + e], i)
+    const pt = rows(P, triPairs, 1)
+    const ptList = P + 1
+    const pTris = ptList + pt.list.length
+    const ptopoData = new Uint32Array(pTris + t.tris.length)
+    ptopoData.set(pt.start, 0)
+    ptopoData.set(pt.list, ptList)
+    ptopoData.set(t.tris, pTris)
+    const ptopo = make("sheet topology", ptopoData)
+
+    // the vertices drawn, each with its particle and its own skin blend
+    const rvData = new ArrayBuffer(R * 48)
+    const rvF = new Float32Array(rvData)
+    const rvU = new Uint32Array(rvData)
+    for (let i = 0; i < R; i++) {
+      rvU[i * 12] = t.verts[i]
+      rvU[i * 12 + 1] = t.vertParticle[i]
+      rvU[i * 12 + 2] = base ? 1 : 0
+      skinOf(t.verts[i], rvF, rvU, i * 12 + 4)
+    }
+    const rv = make("render vertices", rvU)
+
+    // state
+    const bodyPos = [make("body positions a", S * 16), make("body positions b", S * 16)]
+    const bodyNor = [make("body normals a", S * 16), make("body normals b", S * 16)]
+    const target = [make("places a", P * 16), make("places b", P * 16)]
+    const X = make("positions", P * 16, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC)
+    this.positions = X
+    const XA = make("positions, predicted", P * 16)
+    const V = make("velocities", P * 16)
+    const pnor = make("sheet normals", P * 16)
+    this.planesRest = new Uint32Array(P * 20)
+    for (let p = 0; p < P; p++) this.planesRest[p * 20 + 16] = t.near0[p]
+    this.planesBuffer = make("planes", this.planesRest)
+    const baseOrSpare = base ?? make("no morph base", 16)
+
+    this.frameBuffer = make("frame", FRAME_WORDS * 4, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST)
+    const stepData = new Float32Array((N * MAX_STEPS * STEP_STRIDE) / 4)
+    for (let s = 0; s < N * MAX_STEPS; s++) stepData[(s * STEP_STRIDE) / 4] = s + 1
+    const stepBuffer = make("substeps", stepData, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST)
+
+    const u = this.frameU32
+    const f = this.frameF32
+    const h = 1 / 60 / N
+    u[0] = S; u[1] = P; u[2] = R
+    u[4] = vtList; u[5] = bTris; u[6] = P + 1; u[7] = ptList
+    u[8] = pTris; u[10] = N; u[11] = marks; u[12] = this.active; u[28] = activeAt
+    f[15] = o.thickness; f[16] = o.friction; f[17] = o.follow; f[18] = o.damping
+    f[21] = o.slack; f[23] = t.normalSign
+    f[24] = o.collision; f[25] = VEL_DAMP; f[26] = REACH * REACH; f[27] = DEEP
+    f[13] = h; f[14] = o.gravity * h
+    f[19] = o.stretch / (h * h); f[20] = o.bend / (h * h)
+
+    const made = programsOf(device)
+    const group = (pass: string, named: Record<string, GPUBuffer>) => {
+      const def = PASSES.find((p) => p.name === pass)!
+      return device.createBindGroup({
+        label: `cloth ${pass}`,
+        layout: made.get(pass)!.layout,
+        entries: def.bindings.map(([kind, name], binding) => ({
+          binding,
+          resource: kind === "step" ? { buffer: named[name], size: 16 } : { buffer: named[name] },
+        })),
+      })
+    }
+    for (let a = 0; a < 2; a++) {
+      const b = 1 - a
+      // this frame writes side `a`; side `b` holds the last frame's
+      const named = {
+        F: this.frameBuffer, U: stepBuffer, skin, bodyVert, topo, ps, cons, ptopo, rv,
+        bodyPos: bodyPos[a], bodyNor: bodyNor[a], bodyPos0: bodyPos[b], bodyNor0: bodyNor[b],
+        target1: target[a], target0: target[b],
+        X, XA, V, pnor, planes: this.planesBuffer, vb: vertices, base: baseOrSpare,
+        Xin: XA, K: batchBuffer, batches,
+      }
+      this.groups.push(Object.fromEntries(PASSES.filter((p) => p.name !== "relax").map((p) => [p.name, group(p.name, named)])))
+      this.relaxGroups.push(group("relax", named))
+    }
+  }
+
+  /** How the sheet is divided: see ClothSim.info. */
+  get info() {
+    return this.sim.info
+  }
+
+  /** The sheet back where the skeleton has it, at rest, on the next frame. */
+  reset(): void {
+    this.started = false
+    this.clock = 0
+  }
+
+  /**
+   * One frame into `encoder`: the pose the skin matrices buffer holds, `dt`
+   * seconds after the last. The buffer must be written before the encoder is
+   * submitted.
+   */
+  encode(encoder: GPUCommandEncoder, dt: number): void {
+    const { S, P, R } = this.counts
+    const first = !this.started
+    // The solver's step is fixed, so the cloth is the same cloth at any frame
+    // rate: a frame runs as many steps as its time holds, the rest kept for the next.
+    const h = 1 / 60 / this.substeps
+    let N = 0
+    if (!first && dt > 1e-6 && dt <= MAX_DT) {
+      this.clock += dt
+      N = Math.round(this.clock / h)
+      if (N > this.substeps * MAX_STEPS) {
+        N = this.substeps * MAX_STEPS
+        this.clock = 0
+      } else this.clock -= N * h
+    }
+    // A pose changed while time stands still, or a frame too long to simulate
+    // across: the sheet is carried with the skeleton, keeping its shape on it.
+    const carried = !first && N < 1
+    const simulate = N >= 1
+    this.parity = 1 - this.parity
+    const g = this.groups[this.parity]
+    const made = programsOf(this.device)
+    if (first) this.device.queue.writeBuffer(this.planesBuffer, 0, this.planesRest)
+
+    const u = this.frameU32
+    const f = this.frameF32
+    u[3] = (first ? 1 : 0) | (carried ? 2 : 0) | (this.havePrevBody ? 4 : 0)
+    u[9] = this.frame
+    u[10] = Math.max(N, 1)
+    if (simulate) this.frame++
+    this.device.queue.writeBuffer(this.frameBuffer, 0, this.frameData)
+
+    const pass = encoder.beginComputePass({ label: "cloth" })
+    const run = (name: string, count: number, group: GPUBindGroup = g[name], offsets?: number[]) => {
+      pass.setPipeline(made.get(name)!.pipeline)
+      if (offsets) pass.setBindGroup(0, group, offsets)
+      else pass.setBindGroup(0, group)
+      pass.dispatchWorkgroups(Math.ceil(count / 64))
+    }
+    run("body", S)
+    run("bodyNor", S)
+    run("place", P)
+    run("carry", P)
+    const A = this.active
+    if (simulate && A > 0) {
+      run("planes", P)
+      for (let s = 0; s < N; s++) {
+        const at = [s * STEP_STRIDE]
+        run("predict", A, g.predict, at)
+        for (let c = 0; c < this.batchCounts.length; c++) run("relax", this.batchCounts[c], this.relaxGroups[this.parity], [at[0], c * STEP_STRIDE])
+        run("finish", A, g.finish, at)
+      }
+    }
+    run("normals", P)
+    run("write", R)
+    pass.end()
+    // from here the other side of the ping-pong holds this frame's body
+    this.started = true
+    this.havePrevBody = true
+  }
+
+  destroy(): void {
+    for (const b of this.buffers) b.destroy()
+    this.buffers.length = 0
+  }
+}
