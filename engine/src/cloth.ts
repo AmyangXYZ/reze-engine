@@ -87,6 +87,8 @@ export const VEL_DAMP = 0.995
 export const MAX_DT = 1 / 10
 /** A pose that moves the sheet this far in one frame is a cut, not motion. */
 export const JUMP = 3
+/** The most a thick garment's two sheets are apart: 8 mm. */
+const THICK_REACH = 0.1
 /** Body vertices spread evenly over the surface: where a particle's search for the surface restarts. */
 export const MARKS = 96
 /** The most a frame simulates, in sixtieths of a second: a slower frame's cloth runs slow. */
@@ -105,6 +107,8 @@ export class ClothSim {
   // render vertices and the particle each one is
   private readonly verts: Int32Array
   private readonly vertParticle: Int32Array
+  /** How far along its particle's normal each vertex is drawn: the outer sheet of a thick garment. */
+  private readonly lift: Float32Array
   private readonly rep: Int32Array
   private readonly tris: Int32Array
   private readonly normalSign: number
@@ -193,6 +197,28 @@ export class ClothSim {
       verts.push(v)
       vertParticle.push(p)
     }
+    // A garment exported with thickness is two sheets a hair apart, joined at
+    // the hems. The inner one is simulated; the outer one's vertices take the
+    // inner particle across from them, and are drawn that far off it.
+    const lift = new Float32Array(verts.length)
+    {
+      const twin = outerLayer(bind, rep, verts, vertParticle, indices, cStart, cCount, src.colliders)
+      if (twin) {
+        const renumber = new Int32Array(rep.length).fill(-1)
+        const kept: number[] = []
+        for (let q = 0; q < rep.length; q++) if (twin.leader[q] < 0) { renumber[q] = kept.length; kept.push(rep[q]) }
+        for (let i = 0; i < verts.length; i++) {
+          const q = vertParticle[i]
+          const lead = twin.leader[q]
+          if (lead >= 0) lift[i] = twin.lift[q]
+          vertParticle[i] = renumber[lead >= 0 ? lead : q]
+          seen.set(verts[i], lift[i] !== 0 ? -1 : vertParticle[i])
+        }
+        rep.length = 0
+        rep.push(...kept)
+      }
+    }
+    this.lift = lift
     const P = rep.length
     this.particleCount = P
     this.verts = Int32Array.from(verts)
@@ -211,6 +237,8 @@ export class ClothSim {
       const a = seen.get(indices[i])!
       const b = seen.get(indices[i + 1])!
       const c = seen.get(indices[i + 2])!
+      // the outer sheet's triangles, and the hems joining it, are drawn only
+      if (a < 0 || b < 0 || c < 0) continue
       if (a !== b && b !== c && a !== c) tris.push(a, b, c)
     }
     this.tris = Int32Array.from(tris)
@@ -261,6 +289,7 @@ export class ClothSim {
       this.triangleNormals(rest, n)
       let dot = 0
       for (let i = 0; i < verts.length; i++) {
+        if (lift[i] !== 0) continue
         const v = verts[i] * STRIDE
         const p = vertParticle[i] * 3
         dot += n[p] * bind[v + 3] + n[p + 1] * bind[v + 4] + n[p + 2] * bind[v + 5]
@@ -581,6 +610,7 @@ export class ClothSim {
       weights: this.weights,
       verts: this.verts,
       vertParticle: this.vertParticle,
+      lift: this.lift,
       rep: this.rep,
       tris: this.tris,
       normalSign: this.normalSign,
@@ -1207,16 +1237,19 @@ export class ClothSim {
       const i00 = c00 * id, i01 = c01 * id, i02 = c02 * id
       const i10 = (m12 * m20 - m10 * m22) * id, i11 = (m00 * m22 - m02 * m20) * id, i12 = (m02 * m10 - m00 * m12) * id
       const i20 = (m10 * m21 - m11 * m20) * id, i21 = (m01 * m20 - m00 * m21) * id, i22 = (m00 * m11 - m01 * m10) * id
-      const px = x[p] - tx
-      const py = x[p + 1] - ty
-      const pz = x[p + 2] - tz
+      // the outer sheet of a thick garment: off its particle, along the normal
+      const up = this.lift[i]
+      const nl = up !== 0 ? up / (Math.hypot(nor[p], nor[p + 1], nor[p + 2]) || 1) : 0
+      const px = x[p] + nor[p] * nl - tx
+      const py = x[p + 1] + nor[p + 1] * nl - ty
+      const pz = x[p + 2] + nor[p + 2] * nl - tz
       const bx = i00 * px + i01 * py + i02 * pz
       const by = i10 * px + i11 * py + i12 * pz
       const bz = i20 * px + i21 * py + i22 * pz
       let nx = i00 * nor[p] + i01 * nor[p + 1] + i02 * nor[p + 2]
       let ny = i10 * nor[p] + i11 * nor[p + 1] + i12 * nor[p + 2]
       let nz = i20 * nor[p] + i21 * nor[p + 1] + i22 * nor[p + 2]
-      const l = sign / (Math.hypot(nx, ny, nz) || 1)
+      const l = (up !== 0 ? -sign : sign) / (Math.hypot(nx, ny, nz) || 1)
       nx *= l
       ny *= l
       nz *= l
@@ -1239,4 +1272,191 @@ export class ClothSim {
       if (base) for (let k = 0; k < 3; k++) base[v * 5 + k] = this.bind[v * STRIDE + k]
     }
   }
+}
+
+/**
+ * The outer sheet of a garment exported with thickness: for each welded
+ * particle, the inner particle it lies across from (`leader`, -1 for a
+ * particle that is simulated) and how far along that one's normal it sits.
+ * Null for a single sheet.
+ */
+function outerLayer(
+  bind: Float32Array,
+  rep: number[],
+  verts: number[],
+  vertParticle: number[],
+  indices: Uint32Array | Uint16Array | ArrayLike<number>,
+  cStart: number,
+  cCount: number,
+  colliders: readonly (readonly [number, number])[],
+): { leader: Int32Array; lift: Float32Array } | null {
+  const P = rep.length
+  const of = new Map<number, number>()
+  for (let i = 0; i < verts.length; i++) of.set(verts[i], vertParticle[i])
+  const pos = new Float64Array(P * 3)
+  for (let p = 0; p < P; p++) for (let k = 0; k < 3; k++) pos[p * 3 + k] = bind[rep[p] * STRIDE + k]
+  const nor = new Float64Array(P * 3)
+  const edges = new Set<number>()
+  for (let i = cStart; i + 2 < cStart + cCount; i += 3) {
+    const a = of.get(indices[i])!
+    const b = of.get(indices[i + 1])!
+    const c = of.get(indices[i + 2])!
+    if (a === b || b === c || a === c) continue
+    const ux = pos[b * 3] - pos[a * 3], uy = pos[b * 3 + 1] - pos[a * 3 + 1], uz = pos[b * 3 + 2] - pos[a * 3 + 2]
+    const vx = pos[c * 3] - pos[a * 3], vy = pos[c * 3 + 1] - pos[a * 3 + 1], vz = pos[c * 3 + 2] - pos[a * 3 + 2]
+    const n = [uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx]
+    for (const q of [a, b, c]) for (let k = 0; k < 3; k++) nor[q * 3 + k] += n[k]
+    edges.add(a < b ? a * P + b : b * P + a)
+    edges.add(b < c ? b * P + c : c * P + b)
+    edges.add(a < c ? a * P + c : c * P + a)
+  }
+  for (let p = 0; p < P; p++) {
+    const l = Math.hypot(nor[p * 3], nor[p * 3 + 1], nor[p * 3 + 2]) || 1
+    for (let k = 0; k < 3; k++) nor[p * 3 + k] /= l
+  }
+  // each particle's nearest one behind it, facing the other way
+  const cell = (x: number, y: number, z: number) =>
+    (Math.imul(Math.floor(x / THICK_REACH), 73856093) ^ Math.imul(Math.floor(y / THICK_REACH), 19349663) ^ Math.imul(Math.floor(z / THICK_REACH), 83492791)) | 0
+  const grid = new Map<number, number[]>()
+  for (let p = 0; p < P; p++) {
+    const k = cell(pos[p * 3], pos[p * 3 + 1], pos[p * 3 + 2])
+    let list = grid.get(k)
+    if (!list) grid.set(k, (list = []))
+    list.push(p)
+  }
+  // `facing`: only one whose normal is opposite and that lies straight behind;
+  // without it, the nearest of `among` in reach
+  const nearest = (p: number, facing: boolean, among?: (q: number) => boolean): number => {
+    const x = pos[p * 3], y = pos[p * 3 + 1], z = pos[p * 3 + 2]
+    let best = THICK_REACH * THICK_REACH
+    let found = -1
+    for (let dx = -1; dx <= 1; dx++)
+      for (let dy = -1; dy <= 1; dy++)
+        for (let dz = -1; dz <= 1; dz++) {
+          const list = grid.get(cell(x + dx * THICK_REACH, y + dy * THICK_REACH, z + dz * THICK_REACH))
+          if (!list) continue
+          for (const q of list) {
+            if (q === p) continue
+            const ex = pos[q * 3] - x, ey = pos[q * 3 + 1] - y, ez = pos[q * 3 + 2] - z
+            const d2 = ex * ex + ey * ey + ez * ez
+            if (d2 >= best || d2 < 1e-10) continue
+            if (facing) {
+              if (nor[p * 3] * nor[q * 3] + nor[p * 3 + 1] * nor[q * 3 + 1] + nor[p * 3 + 2] * nor[q * 3 + 2] > -0.5) continue
+              const along = ex * nor[p * 3] + ey * nor[p * 3 + 1] + ez * nor[p * 3 + 2]
+              if (along >= 0 || along * along < d2 * 0.8) continue
+            } else if (!among!(q)) continue
+            best = d2
+            found = q
+          }
+        }
+    return found
+  }
+  // a single sheet says so in a sample, and costs no more than that
+  {
+    const stride = Math.max(1, Math.floor(P / 1500))
+    let tried = 0
+    let hit = 0
+    for (let p = 0; p < P; p += stride) {
+      tried++
+      const q = nearest(p, true)
+      if (q >= 0 && nearest(q, true) === p) hit++
+    }
+    if (hit < tried * 0.7) return null
+  }
+  const behind = new Int32Array(P).fill(-1)
+  for (let p = 0; p < P; p++) behind[p] = nearest(p, true)
+  let paired = 0
+  for (let p = 0; p < P; p++) {
+    if (behind[p] >= 0 && behind[behind[p]] === p) paired++
+    else behind[p] = -1
+  }
+  for (let p = 0; p < P; p++) if (behind[p] >= 0 && behind[behind[p]] !== p) behind[p] = -1
+  if (paired < P * 0.7) return null
+  // The sheets: particles joined by an edge whose twins are joined too (a hem's
+  // edges cross between the sheets, and their twins are not).
+  const adj: number[][] = Array.from({ length: P }, () => [])
+  for (const k of edges) {
+    const a = Math.floor(k / P)
+    const b = k % P
+    const ta = behind[a]
+    const tb = behind[b]
+    if (ta < 0 || tb < 0 || ta === b) continue
+    if (!edges.has(ta < tb ? ta * P + tb : tb * P + ta)) continue
+    adj[a].push(b)
+    adj[b].push(a)
+  }
+  const sheet = new Int32Array(P).fill(-1)
+  const sheets: number[][] = []
+  for (let p = 0; p < P; p++) {
+    if (behind[p] < 0 || sheet[p] >= 0) continue
+    const members = [p]
+    sheet[p] = sheets.length
+    for (let h = 0; h < members.length; h++)
+      for (const q of adj[members[h]])
+        if (sheet[q] < 0) {
+          sheet[q] = sheets.length
+          members.push(q)
+        }
+    sheets.push(members)
+  }
+  // Of each sheet and the one across from it, the one nearer the body is inner.
+  const body: number[] = []
+  {
+    const taken = new Set<number>()
+    for (const [start, count] of colliders) for (let i = start; i < start + count; i++) taken.add(indices[i])
+    const stride = Math.max(1, Math.floor(taken.size / 4000))
+    let i = 0
+    for (const v of taken) if (i++ % stride === 0) body.push(bind[v * STRIDE], bind[v * STRIDE + 1], bind[v * STRIDE + 2])
+  }
+  const off = (p: number) => {
+    let best = Infinity
+    for (let i = 0; i < body.length; i += 3) {
+      const d = (body[i] - pos[p * 3]) ** 2 + (body[i + 1] - pos[p * 3 + 1]) ** 2 + (body[i + 2] - pos[p * 3 + 2]) ** 2
+      if (d < best) best = d
+    }
+    return best
+  }
+  const leader = new Int32Array(P).fill(-1)
+  const lift = new Float32Array(P)
+  const decided = new Int8Array(sheets.length)
+  for (let s = 0; s < sheets.length; s++) {
+    if (decided[s]) continue
+    const members = sheets[s]
+    const across = sheet[behind[members[0]]]
+    if (across === s) continue
+    // a vote of up to 64 pairs along the sheet
+    let inner = 0
+    const stride = Math.max(1, Math.floor(members.length / 64))
+    for (let i = 0; i < members.length; i += stride) inner += off(members[i]) <= off(behind[members[i]]) ? 1 : -1
+    decided[s] = inner >= 0 ? 1 : -1
+    decided[across] = inner >= 0 ? -1 : 1
+  }
+  const follow = (p: number, q: number) => {
+    leader[p] = q
+    lift[p] = (pos[p * 3] - pos[q * 3]) * nor[q * 3] + (pos[p * 3 + 1] - pos[q * 3 + 1]) * nor[q * 3 + 1] + (pos[p * 3 + 2] - pos[q * 3 + 2]) * nor[q * 3 + 2]
+    if (lift[p] === 0) lift[p] = -1e-6
+  }
+  const outer = (p: number) => behind[p] >= 0 && decided[sheet[p]] === -1
+  const inner = (p: number) => behind[p] >= 0 && decided[sheet[p]] === 1
+  for (let p = 0; p < P; p++) if (outer(p) && inner(behind[p])) follow(p, behind[p])
+  // A particle with no twin (a sharp fold, a corner of a hem) that sits among
+  // the outer sheet's goes with the nearest inner one.
+  const beside: number[][] = Array.from({ length: P }, () => [])
+  for (const k of edges) {
+    beside[Math.floor(k / P)].push(k % P)
+    beside[k % P].push(Math.floor(k / P))
+  }
+  for (let p = 0; p < P; p++) {
+    if (behind[p] >= 0) continue
+    let out = 0
+    let within = 0
+    for (const q of beside[p]) {
+      if (outer(q)) out++
+      else if (inner(q)) within++
+    }
+    if (out <= within) continue
+    const q = nearest(p, false, inner)
+    if (q >= 0) follow(p, q)
+  }
+  return { leader, lift }
 }

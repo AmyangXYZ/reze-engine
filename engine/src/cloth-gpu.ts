@@ -487,10 +487,16 @@ fn closest(a: vec3f, b: vec3f, c: vec3f, p: vec3f) -> vec3f {
   let det = dot(c0, cross(c1, c2));
   if (abs(det) < 1e-12) { return; }
   let inv = transpose(mat3x3f(cross(c1, c2), cross(c2, c0), cross(c0, c1))) * (1.0 / det);
-  let b = inv * (X[r.ids.y].xyz - m[3].xyz);
-  var n = inv * pnor[r.ids.y].xyz;
+  // the outer sheet of a thick garment: off its particle, along the normal, and facing the other way
+  let lift = bitcast<f32>(r.ids.w);
+  let pn = pnor[r.ids.y].xyz;
+  let pl = length(pn);
+  var at = X[r.ids.y].xyz;
+  if (lift != 0.0 && pl > 0.0) { at += pn * (lift / pl); }
+  let b = inv * (at - m[3].xyz);
+  var n = inv * pn;
   let l = length(n);
-  if (l > 0.0) { n = n * (F.sign / l); }
+  if (l > 0.0) { n = n * (select(F.sign, -F.sign, lift != 0.0) / l); }
   let o = r.ids.x * 8u;
   vb[o] = b.x; vb[o + 1u] = b.y; vb[o + 2u] = b.z;
   vb[o + 3u] = n.x; vb[o + 4u] = n.y; vb[o + 5u] = n.z;
@@ -756,6 +762,7 @@ export class ClothGpu {
       rvU[i * 12] = t.verts[i]
       rvU[i * 12 + 1] = t.vertParticle[i]
       rvU[i * 12 + 2] = base ? 1 : 0
+      rvF[i * 12 + 3] = t.lift[i]
       skinOf(t.verts[i], rvF, rvU, i * 12 + 4)
     }
     const rv = make("render vertices", rvU)
