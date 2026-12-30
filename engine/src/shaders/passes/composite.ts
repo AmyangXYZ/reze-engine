@@ -156,9 +156,10 @@ override APPLY_GAMMA: bool = true;
 //            the compiled variant IS the flag.
 // viewU[3] = (camera right, tanHalfFov·aspect); viewU[4] = (camera up, tanHalfFov);
 // viewU[5] = (camera forward, field pairs off this frame) — refreshed per frame
-//            while skybox/effect active. .w = half off + 2 × full off: a pair
-//            nothing drew into this frame is not drawn, and the half pair a
-//            filter consumed is not laid down again (_rzFieldFull/_rzFieldHalf).
+//            while skybox/effect active. .w as bits: 1 half off, 2 full off (a
+//            pair nothing drew into this frame is not drawn, and the half pair
+//            a filter consumed is not laid down again, _rzFieldFull/_rzFieldHalf),
+//            4 the half pair in front (_rzFieldPairs).
 // viewU[6] = (time seconds, view transform id, canvas width, canvas height).
 // viewU[7] = (grade offset.rgb, contrast);  viewU[8] = (grade power.rgb, saturation);
 // viewU[9] = (grade slope.rgb, grade flags) — bit 0 the CDL grade(), bit 1 the
@@ -215,12 +216,18 @@ override APPLY_GAMMA: bool = true;
 @group(0) @binding(20) var fieldBgHalfTex: texture_2d<f32>;
 @group(0) @binding(21) var fieldFgHalfTex: texture_2d<f32>;
 
-/** Two field layers into one, premultiplied OVER, top in front. A resolution
- *  boundary is a layer boundary: within a pair, effects blend in document
- *  order; across pairs, full res wins. (No backticks in here — this string is
- *  a TS template literal and one ends it mid-shader.) */
+/** Two field layers into one, premultiplied OVER, top in front. (No backticks
+ *  in here — this string is a TS template literal and one ends it mid-shader.) */
 fn rzFieldMerge(top: vec4f, bot: vec4f) -> vec4f {
   return vec4f(top.rgb + bot.rgb * (1.0 - top.a), top.a + bot.a * (1.0 - top.a));
+}
+
+/** The full and the half pair into one. A resolution boundary is a layer
+ *  boundary: within a pair, effects blend in document order; across pairs, the
+ *  one holding the last effect is in front (viewU[5].w, bit 4: the half pair). */
+fn _rzFieldPairs(full: vec4f, half: vec4f) -> vec4f {
+  if ((u32(viewU[5].w) & 4u) != 0u) { return rzFieldMerge(half, full); }
+  return rzFieldMerge(full, half);
 }
 
 /** One field layer as the composite lays it down, or nothing for a pair left
@@ -229,11 +236,11 @@ fn rzFieldMerge(top: vec4f, bot: vec4f) -> vec4f {
  *  the sum. */
 fn _rzFieldFull(t: texture_2d<f32>, uv: vec2f) -> vec4f {
   let v = clamp(textureSampleLevel(t, bloomSamp, uv, 0.0), vec4f(0.0), vec4f(1.0));
-  return select(v, vec4f(0.0), viewU[5].w >= 2.0);
+  return select(v, vec4f(0.0), (u32(viewU[5].w) & 2u) != 0u);
 }
 fn _rzFieldHalf(t: texture_2d<f32>, uv: vec2f) -> vec4f {
   let v = clamp(textureSampleLevel(t, bloomSamp, uv, 0.0), vec4f(0.0), vec4f(1.0));
-  return select(v, vec4f(0.0), viewU[5].w == 1.0 || viewU[5].w == 3.0);
+  return select(v, vec4f(0.0), (u32(viewU[5].w) & 1u) != 0u);
 }
 
 /** The scene's premultiplied HDR light and coverage through the pixel filter
@@ -874,7 +881,7 @@ const BACKGROUND_CALL = /* wgsl */ `
     // draw. So rgb is already scaled by its own alpha and must not be again.
     // With one effect drawing over a cleared target this is identical to the
     // straight form it replaced.
-    let bgFx = rzFieldMerge(
+    let bgFx = _rzFieldPairs(
       _rzFieldFull(fieldBgTex, fragCoord.xy / fullSz),
       // The half pair, unless a filter consumed it or nothing drew in it.
       _rzFieldHalf(fieldBgHalfTex, fragCoord.xy / fullSz));
@@ -887,7 +894,7 @@ const BACKGROUND_CALL = /* wgsl */ `
 // the model covers, because covering them is the point.
 const FOREGROUND_CALL = /* wgsl */ `
   // Premultiplied, as the background layer above — same reason.
-  let fgFx = rzFieldMerge(
+  let fgFx = _rzFieldPairs(
     _rzFieldFull(fieldFgTex, fragCoord.xy / fullSz),
     _rzFieldHalf(fieldFgHalfTex, fragCoord.xy / fullSz));
   outRgb = fgFx.rgb + outRgb * (1.0 - fgFx.a);

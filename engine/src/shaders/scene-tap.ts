@@ -65,10 +65,14 @@ export function sceneTapApi(
 @group(${group}) @binding(${layers[2]}) var _rzLayerBgHalf: texture_2d<f32>;
 @group(${group}) @binding(${layers[3]}) var _rzLayerFgHalf: texture_2d<f32>;
 
-/** Premultiplied OVER, top in front — the composite's rzFieldMerge, restated so
- *  this file keeps importing nothing. A resolution boundary is a layer
- *  boundary: full res over half, exactly as the composite reads them. */
-fn _rzLayerOver(top: vec4f, bot: vec4f) -> vec4f {
+/** The full and the half pair into one, premultiplied OVER — the composite's
+ *  _rzFieldPairs, restated so this file keeps importing nothing. A resolution
+ *  boundary is a layer boundary, and the pair holding the last effect is in
+ *  front (viewU[5].w, bit 4: the half pair), exactly as the composite reads them. */
+fn _rzLayerOver(full: vec4f, half: vec4f) -> vec4f {
+  let halfTop = (u32(viewU[5].w) & 4u) != 0u;
+  let top = select(full, half, halfTop);
+  let bot = select(half, full, halfTop);
   return vec4f(top.rgb + bot.rgb * (1.0 - top.a), top.a + bot.a * (1.0 - top.a));
 }
 fn _rzLayerBg(uv: vec2f) -> vec4f {

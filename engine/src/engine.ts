@@ -6483,19 +6483,26 @@ fn neutral(color: vec3f) -> vec3f {
    * alone draws into is not cleared and stored as transparent, it is left out
    * of the composite (fieldPairsOff). The full pair holds the plain full-res
    * effects, and the filters' chain ends on it.
+   *
+   * `halfOnTop`: the pairs are laid one over the other in the order of the
+   * effects, as far as two layers can keep it: the pair holding the LAST plain
+   * effect goes in front. Smoke (#halfres) listed after a full-res sea drifts
+   * over it; listed before, the sea covers it.
    */
-  private fieldPairsDrawn(): { full: boolean; half: boolean } {
+  private fieldPairsDrawn(): { full: boolean; half: boolean; halfOnTop: boolean } {
     let full = false
     let half = false
+    let halfOnTop = false
     for (const e of this.effects) {
       if (!e.fieldPipeline || !e.fieldBindGroups || e.weight <= 0) continue
       if (e.filter || e.fieldLayer === 0) full = true
       else if (e.fieldLayer === 1) half = true
+      if (!e.filter) halfOnTop = e.fieldLayer === 1
     }
-    return { full: full && this.fieldPairUsed(0), half: half && this.fieldPairUsed(1) }
+    return { full: full && this.fieldPairUsed(0), half: half && this.fieldPairUsed(1), halfOnTop }
   }
 
-  /** viewU[5].w: half off + 2 × full off. */
+  /** viewU[5].w, as bits: 1 half off, 2 full off, 4 the half pair in front. */
   private fieldPairsOff = 0
 
   private filtersDrawn(): number {
@@ -9964,7 +9971,7 @@ fn neutral(color: vec3f) -> vec3f {
     // The field pairs the composite reads, on the frame they are drawn — the
     // camera uniforms went out before the schedules were known.
     const pairs = this.fieldPairsDrawn()
-    const off = (pairs.half && this.filtersDrawn() === 0 ? 0 : 1) + (pairs.full ? 0 : 2)
+    const off = (pairs.half && this.filtersDrawn() === 0 ? 0 : 1) + (pairs.full ? 0 : 2) + (pairs.halfOnTop ? 4 : 0)
     if (off !== this.fieldPairsOff && this.compositeUniformBuffer) {
       this.fieldPairsOff = off
       this.compositeUniformData[23] = off
