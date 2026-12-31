@@ -95,8 +95,12 @@ const FOLLOW_REACH = 0.2
 const LAYER = 0.125
 /** The most a layer keeps off the one under it: 2 mm. */
 const LAYER_GAP = 0.025
-/** Cloth is a fold over a particle when the way to it along the cloth is at least this many times the way straight across. */
-const FOLD = 3
+/**
+ * Cloth is a fold over a particle when the way to it along the cloth is more than this many times the way straight
+ * across. Round a right-angle bend the way along is at most 1.41 times the way across: beyond that the cloth has
+ * turned back on itself.
+ */
+const FOLD = 1.5
 /** How far over the panel under it a patch's particle may lie to be quilted to it: 3 cm (patches). */
 const PATCH = 0.375
 /** How squarely the panel under a patch lies toward the body: cos 45°. */
@@ -2287,7 +2291,7 @@ function patches(
  * the modelled garment. The triangle is of another piece, or of the particle's
  * own where the piece lies over itself: a pleat, a ruffle on the panel it is
  * gathered into. It is a fold, and not the cloth around the particle, when the
- * way to it along the cloth is at least FOLD times the way straight across.
+ * way to it along the cloth is more than FOLD times the way straight across.
  * The rule is mutual: each side of two layers is given the other, and in the
  * solver each goes its share of the way. A particle sewn inside a triangle
  * keeps to its side of that one, and so does a patch's particle of the panel

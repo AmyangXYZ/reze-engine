@@ -30,9 +30,10 @@ function build() {
     }
   const bodyTris = T.length
   const cols = []
-  for (let k = 0; k <= 10; k++) cols.push([0, k * H, 0])
-  for (let k = 0; k <= 6; k++) cols.push([GAP, 1 - k * H, 1])
-  for (let k = 0; k <= 10; k++) cols.push([2 * GAP, 0.4 + k * H, 2])
+  // (a column on a fold line is of both the faces it joins: -1)
+  for (let k = 0; k <= 10; k++) cols.push([0, k * H, k === 10 ? -1 : 0])
+  for (let k = 0; k <= 6; k++) cols.push([GAP, 1 - k * H, k === 0 || k === 6 ? -1 : 1])
+  for (let k = 0; k <= 10; k++) cols.push([2 * GAP, 0.4 + k * H, k === 0 ? -1 : 2])
   const rows = 16
   const base = V.length / 8
   const face = []
@@ -93,11 +94,13 @@ test("a pleat shaken on the body does not pass through itself", () => {
   const pairs = []
   const X0 = sim.x.slice()
   for (let p = 0; p < P; p++) {
-    if (sim.maxDist[p] === 0) continue
+    if (sim.maxDist[p] === 0 || face[p] < 0) continue
     let best = 2.5 * GAP
     let found = null
     for (let t = 0; t < tris.length; t += 3) {
-      if (face[tris[t]] === face[p] || face[tris[t + 1]] === face[p] || face[tris[t + 2]] === face[p]) continue
+      // a triangle of another face: none of its corners on this one, a fold line's taken with the face beside it
+      const fs = [tris[t], tris[t + 1], tris[t + 2]].map((q) => face[q]).filter((x) => x >= 0)
+      if (!fs.length || fs.includes(face[p])) continue
       const o = over(X0, tris, p, t)
       if (o.inside && Math.abs(o.d) < best) {
         best = Math.abs(o.d)
@@ -119,6 +122,6 @@ test("a pleat shaken on the body does not pass through itself", () => {
       if (o.inside && Math.abs(o.d) < 2.5 * GAP && Math.sign(o.d) !== side) through++
     }
   }
-  // the released one-sided rule let about six a frame through
-  assert.ok(through / frames < 1, `${(through / frames).toFixed(1)} particles a frame through another face, of ${pairs.length}`)
+  // the one-sided rule let about three a frame through
+  assert.ok(through / frames < 0.5, `${(through / frames).toFixed(1)} particles a frame through another face, of ${pairs.length}`)
 })
