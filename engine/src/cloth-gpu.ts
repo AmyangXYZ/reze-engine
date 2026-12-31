@@ -32,7 +32,7 @@ struct Frame {
   friction: f32, follow: f32, damping: f32, stretchW: f32,
   bendW: f32, slack: f32, omega: f32, sign: f32,
   collide: f32, velDamp: f32, reach2: f32, deep: f32,
-  live: u32, pad1: u32, pad2: u32, pad3: u32,
+  live: u32, corners: u32, cornerList: u32, pad3: u32,
 }
 struct Particle {
   pos: vec4f,      // bind position; w: freedom, 0 rides its place
@@ -556,28 +556,48 @@ fn placed(q: u32) -> vec3f {
   let xin = Xin[q].xyz;
   return collideAll(xin, xin, planes[q], U.at / f32(F.N), false);
 }
+// A particle that lies over other cloth keeps to its side of it: the two part
+// between them, the particle one way and the triangle's corners the other,
+// each by its share, and cloth that rides the body does not move. For the rule
+// of particle q at xq: how far it goes (xyz; a corner goes a third of that the
+// other way), and w 1 when the rule is not met.
+fn layerPush(q: u32, xq: vec3f) -> vec4f {
+  let lay = ps[q].layer;
+  if (lay.x == NONE) { return vec4f(0.0); }
+  let la = placed(lay.x);
+  let lb = placed(lay.y);
+  let lc = placed(lay.z);
+  let ln = cross(lb - la, lc - la);
+  let ll = length(ln);
+  if (ll <= 1e-12) { return vec4f(0.0); }
+  let nn = ln / ll;
+  let m = xq - (la + lb + lc) / 3.0;
+  let gap = bitcast<f32>(lay.w);
+  let sd = select(1.0, -1.0, gap < 0.0);
+  let up = dot(m, nn) * sd;
+  if (up >= abs(gap) || dot(m, m) - up * up > bitcast<f32>(ps[q].misc.w)) { return vec4f(0.0); }
+  // the height is over the triangle's middle, a third of each corner
+  let w = f32(ps[q].pos.w != 0.0) + (f32(ps[lay.x].pos.w != 0.0) + f32(ps[lay.y].pos.w != 0.0) + f32(ps[lay.z].pos.w != 0.0)) / 9.0;
+  if (w == 0.0) { return vec4f(0.0); }
+  return vec4f(nn * ((abs(gap) - up) * sd / w), 1.0);
+}
 ` +
       MAIN_ACTIVE(`
   let prev = X[i].xyz;
   var x = collide(Xin[i].xyz, prev, planes[i], (U.at / f32(F.N)));
-  // layers, last, so nothing after them puts a particle back through: one that
-  // lies over another piece keeps to its side of it
-  let lay = ps[i].layer;
-  if (lay.x != 0xffffffffu) {
-    let la = placed(lay.x);
-    let lb = placed(lay.y);
-    let lc = placed(lay.z);
-    let ln = cross(lb - la, lc - la);
-    let ll = length(ln);
-    if (ll > 1e-12) {
-      let nn = ln / ll;
-      let m = x - (la + lb + lc) / 3.0;
-      let gap = bitcast<f32>(lay.w);
-      let sd = select(1.0, -1.0, gap < 0.0);
-      let up = dot(m, nn) * sd;
-      if (up < abs(gap) && dot(m, m) - up * up <= bitcast<f32>(ps[i].misc.w)) { x += nn * ((abs(gap) - up) * sd); }
-    }
+  // layers, last, so nothing after them puts a particle back through: its own
+  // rule, and those of the particles that lie over a triangle it is a corner
+  // of, each constraint met alone and the particle taking their mean
+  var push = layerPush(i, x);
+  var met = push.w;
+  let j1 = cons[F.corners + i + 1u];
+  for (var j = cons[F.corners + i]; j < j1; j++) {
+    let q = cons[F.cornerList + j];
+    let r = layerPush(q, placed(q));
+    push -= vec4f(r.xyz / 3.0, 0.0);
+    met += r.w;
   }
+  if (met > 0.0) { x += push.xyz / met; }
   let vt = (target1[i].xyz - target0[i].xyz) / (F.h * f32(F.N));
   X[i] = vec4f(x, 1.0);
   V[i] = vec4f(vt + ((x - prev) / F.h * F.velDamp - vt) * F.follow, 0.0);`),
@@ -900,10 +920,17 @@ export class ClothGpu {
     for (let p = 0; p < P; p++) if (t.maxDist[p] !== 0) active.push(p)
     this.active = active.length
     const activeAt = P + 1 + con.list.length
-    const consData = new Uint32Array(activeAt + Math.max(active.length, 1))
+    // and, by particle, the particles that lie over a triangle it is a corner of
+    const cornerPairs: number[] = []
+    for (let p = 0; p < P; p++) if (t.layerTri[p * 3] >= 0) for (let k = 0; k < 3; k++) cornerPairs.push(t.layerTri[p * 3 + k], p)
+    const corner = rows(P, cornerPairs, 1)
+    const cornersAt = activeAt + Math.max(active.length, 1)
+    const consData = new Uint32Array(cornersAt + P + 1 + Math.max(corner.list.length, 1))
     consData.set(con.start, 0)
     consData.set(con.list, P + 1)
     consData.set(active, activeAt)
+    consData.set(corner.start, cornersAt)
+    consData.set(corner.list, cornersAt + P + 1)
     const cons = make("constraints", consData)
 
     // each particle's triangles of the sheet, for its normal
@@ -969,7 +996,7 @@ export class ClothGpu {
     const h = 1 / 60 / N
     u[0] = S; u[1] = P; u[2] = R
     u[4] = vtList; u[5] = bTris; u[6] = P + 1; u[7] = ptList
-    u[8] = pTris; u[10] = N; u[11] = marks; u[12] = this.active; u[28] = activeAt
+    u[8] = pTris; u[10] = N; u[11] = marks; u[12] = this.active; u[28] = activeAt; u[29] = cornersAt; u[30] = cornersAt + P + 1
     f[15] = o.thickness; f[16] = o.friction; f[17] = o.follow; f[18] = o.damping
     f[21] = o.slack; f[23] = t.normalSign
     f[24] = o.collision; f[25] = VEL_DAMP; f[26] = REACH * REACH; f[27] = DEEP

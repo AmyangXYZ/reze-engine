@@ -95,8 +95,8 @@ const FOLLOW_REACH = 0.2
 const LAYER = 0.125
 /** The most a layer keeps off the one under it: 2 mm. */
 const LAYER_GAP = 0.025
-/** How many edges from a particle the cloth around it reaches: a triangle further along the mesh that it lies over is a layer. */
-const LAYER_RINGS = 4
+/** Cloth is a fold over a particle when the way to it along the cloth is at least this many times the way straight across. */
+const FOLD = 3
 /** How far over the panel under it a patch's particle may lie to be quilted to it: 3 cm (patches). */
 const PATCH = 0.375
 /** How squarely the panel under a patch lies toward the body: cos 45°. */
@@ -714,7 +714,7 @@ export class ClothSim {
       const follow = followSheet(rest, this.tris, path)
       this.followTri = follow.tri
       this.followW = follow.w
-      const lay = layers(rest, this.tris, (q) => Number.isFinite(path[q]) && follow.tri[q * 3] < 0, off, sewn, patch.tri)
+      const lay = layers(rest, this.tris, (q) => Number.isFinite(path[q]) && follow.tri[q * 3] < 0, sewn, patch.tri)
       this.layerTri = lay.tri
       this.layerGap = lay.gap
     }
@@ -1444,13 +1444,15 @@ export class ClothSim {
       }
       if (collides) this.collide()
       // layers, last, so nothing after them puts a particle back through:
-      // a particle that lies over another piece keeps to its side of it
+      // a particle that lies over other cloth keeps to its side of it. The
+      // two part between them, the particle one way and the triangle's corners
+      // the other, each by its share: cloth that rides the body does not move.
       {
         const lt = this.layerTri
         const lg = this.layerGap
         for (let p = 0; p < P; p++) {
           const a = lt[p * 3] * 3
-          if (a < 0 || maxDist[p] === 0) continue
+          if (a < 0) continue
           const b = lt[p * 3 + 1] * 3
           const c = lt[p * 3 + 2] * 3
           const ux = x[b] - x[a], uy = x[b + 1] - x[a + 1], uz = x[b + 2] - x[a + 2]
@@ -1466,10 +1468,21 @@ export class ClothSim {
           const need = Math.abs(lg[p * 2])
           if (up >= need) continue
           if (mx * mx + my * my + mz * mz - up * up > lg[p * 2 + 1]) continue
-          const push = (need - up) * side
-          x[i] += nx * push
-          x[i + 1] += ny * push
-          x[i + 2] += nz * push
+          // the height is over the triangle's middle, a third of each corner
+          const wp = maxDist[p] !== 0 ? 1 : 0
+          const wa = maxDist[a / 3] !== 0 ? 1 : 0
+          const wb = maxDist[b / 3] !== 0 ? 1 : 0
+          const wc = maxDist[c / 3] !== 0 ? 1 : 0
+          const w = wp + (wa + wb + wc) / 9
+          if (w === 0) continue
+          const push = ((need - up) * side) / w
+          x[i] += nx * push * wp
+          x[i + 1] += ny * push * wp
+          x[i + 2] += nz * push * wp
+          const back = push / 3
+          if (wa) { x[a] -= nx * back; x[a + 1] -= ny * back; x[a + 2] -= nz * back }
+          if (wb) { x[b] -= nx * back; x[b + 1] -= ny * back; x[b + 2] -= nz * back }
+          if (wc) { x[c] -= nx * back; x[c + 1] -= ny * back; x[c + 2] -= nz * back }
         }
       }
 
@@ -2272,29 +2285,18 @@ function patches(
  * triangle) is given the triangle, the side of it the particle is on, and the
  * least gap it keeps: half the gap it is modelled at, so the rule is at rest in
  * the modelled garment. The triangle is of another piece, or of the particle's
- * own where the piece lies over itself: a ruffle on the panel it is gathered
- * into, a fold. A triangle within LAYER_RINGS edges of the particle is the
- * cloth around it, not a layer. Of two pieces the upper is the one whose
- * overlap lies further from the body, and only it is given triangles of the
- * other; where a piece lies over itself the upper fold is told particle by
- * particle. A particle sewn inside a triangle keeps to its side of that one,
- * whichever piece is upper, and so does a patch's particle of the panel
+ * own where the piece lies over itself: a pleat, a ruffle on the panel it is
+ * gathered into. It is a fold, and not the cloth around the particle, when the
+ * way to it along the cloth is at least FOLD times the way straight across.
+ * The rule is mutual: each side of two layers is given the other, and in the
+ * solver each goes its share of the way. A particle sewn inside a triangle
+ * keeps to its side of that one, and so does a patch's particle of the panel
  * triangle it is quilted to (`patch`, offsets into `tris`, -1 for none).
  */
-function layers(rest: Float64Array, tris: Int32Array, held: (p: number) => boolean, off: Float64Array, sewn: Sewn, patch: Int32Array): { tri: Int32Array; gap: Float32Array } {
+function layers(rest: Float64Array, tris: Int32Array, held: (p: number) => boolean, sewn: Sewn, patch: Int32Array): { tri: Int32Array; gap: Float32Array } {
   const P = rest.length / 3
   const tri = new Int32Array(P * 3).fill(-1)
   const gap = new Float32Array(P * 2)
-  const piece = Int32Array.from({ length: P }, (_, p) => p)
-  const pieceOf = (p: number) => {
-    while (piece[p] !== p) p = piece[p] = piece[piece[p]]
-    return p
-  }
-  for (let t = 0; t < tris.length; t += 3) {
-    const a = pieceOf(tris[t])
-    piece[pieceOf(tris[t + 1])] = a
-    piece[pieceOf(tris[t + 2])] = a
-  }
   const CELL = 0.25
   const key = (i: number, j: number, k: number) => (Math.imul(i, 73856093) ^ Math.imul(j, 19349663) ^ Math.imul(k, 83492791)) | 0
   const grid = new Map<number, number[]>()
@@ -2342,75 +2344,53 @@ function layers(rest: Float64Array, tris: Int32Array, held: (p: number) => boole
         next[at[a]++] = tris[t + ((e + 2) % 3)]
       }
   }
-  // around[q] === p + 1: q is within LAYER_RINGS edges of p
-  const around = new Int32Array(P)
+  // along[q]: how far q is from the particle along the cloth, as far as a fold
+  // within LAYER could be told from the cloth around it
+  const along = new Float64Array(P).fill(Infinity)
   const front: number[] = []
-  // the triangle each particle lies over, and of two pieces which is further
-  // from the body where they overlap
+  const far = LAYER * FOLD
   const over = new Int32Array(P).fill(-1)
-  const upper = new Map<number, number>()
-  const pair = (a: number, b: number) => (a < b ? a * P + b : b * P + a)
   const uv = new Float64Array(2)
   for (let p = 0; p < P; p++) {
     if (!held(p) || sewn.on[p] || patch[p] >= 0) continue
     const x = rest[p * 3], y = rest[p * 3 + 1], z = rest[p * 3 + 2]
-    const mine = pieceOf(p)
-    around[p] = p + 1
     front.length = 0
     front.push(p)
-    for (let ring = 0, from = 0; ring < LAYER_RINGS; ring++) {
-      const to = front.length
-      for (; from < to; from++)
-        for (let j = start[front[from]]; j < start[front[from] + 1]; j++) {
-          const q = next[j]
-          if (around[q] === p + 1) continue
-          around[q] = p + 1
-          front.push(q)
-        }
+    along[p] = 0
+    for (let from = 0; from < front.length; from++) {
+      const a = front[from]
+      for (let j = start[a]; j < start[a + 1]; j++) {
+        const q = next[j]
+        const d = along[a] + Math.hypot(rest[q * 3] - rest[a * 3], rest[q * 3 + 1] - rest[a * 3 + 1], rest[q * 3 + 2] - rest[a * 3 + 2])
+        if (d >= along[q] || d > far) continue
+        // new, or reached by a shorter way: its neighbours again
+        front.push(q)
+        along[q] = d
+      }
     }
     let best = LAYER * LAYER
     let found = -1
     for (const t of grid.get(key(Math.floor(x / CELL), Math.floor(y / CELL), Math.floor(z / CELL)))!) {
-      if (around[tris[t]] === p + 1 || around[tris[t + 1]] === p + 1 || around[tris[t + 2]] === p + 1) continue
-      const d = nearOnTriangle(rest, tris[t] * 3, tris[t + 1] * 3, tris[t + 2] * 3, x, y, z, uv)
-      if (d < best) {
-        best = d
-        found = t
-      }
+      const ia = tris[t], ib = tris[t + 1], ic = tris[t + 2]
+      const d = nearOnTriangle(rest, ia * 3, ib * 3, ic * 3, x, y, z, uv)
+      if (d >= best) continue
+      const way = Math.min(along[ia], along[ib], along[ic])
+      if (way * way <= FOLD * FOLD * d) continue
+      best = d
+      found = t
     }
+    for (const q of front) along[q] = Infinity
     if (found < 0) continue
     // lying over it: mostly off its plane, not beside it
     const up = above(p, found)
     if (up * up < best * 0.5) continue
     over[p] = found
-    const theirs = pieceOf(tris[found])
-    if (theirs === mine) continue
-    const further = off[p] - (off[tris[found]] + off[tris[found + 1]] + off[tris[found + 2]]) / 3
-    const k = pair(mine, theirs)
-    upper.set(k, (upper.get(k) ?? 0) + (mine < theirs ? further : -further))
   }
   for (let p = 0; p < P; p++) {
     const t = sewn.on[p] ? sewn.tri[p] : patch[p] >= 0 ? patch[p] : over[p]
     if (t < 0 || !held(p)) continue
-    const mine = pieceOf(p)
-    const theirs = pieceOf(tris[t])
-    if (patch[p] >= 0 && !sewn.on[p]) {
-      // a patch keeps to its side of the panel it is quilted to
-      const up = above(p, t)
-      if (up !== 0) give(p, t, up)
-      continue
-    }
-    if (mine === theirs) {
-      // a piece over itself: the fold further from the body keeps off the other
-      const up = above(p, t)
-      if (up !== 0 && off[p] > (off[tris[t]] + off[tris[t + 1]] + off[tris[t + 2]]) / 3) give(p, t, up)
-      continue
-    }
-    const lead = upper.get(pair(mine, theirs)) ?? (mine < theirs ? 1 : -1) * (off[p] - (off[tris[t]] + off[tris[t + 1]] + off[tris[t + 2]]) / 3)
-    const isUpper = mine < theirs ? lead > 0 : lead < 0
     const up = above(p, t)
-    if (up === 0 || (!isUpper && !sewn.on[p])) continue
-    give(p, t, up)
+    if (up !== 0) give(p, t, up)
   }
   return { tri, gap }
 }
