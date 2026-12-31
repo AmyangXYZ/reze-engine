@@ -97,7 +97,17 @@ const LAYER = 0.125
 const LAYER_GAP = 0.025
 /** How many edges from a particle the cloth around it reaches: a triangle further along the mesh that it lies over is a layer. */
 const LAYER_RINGS = 4
+/** How far over the panel under it a patch's particle may lie to be quilted to it: 3 cm (patches). */
+const PATCH = 0.375
+/** How squarely the panel under a patch lies toward the body: cos 45°. */
+const PATCH_TOWARD = 0.7
+/** How much of a region lies over its panel to be a patch on it. */
+const PATCH_SHARE = 0.6
 /** How near two pieces' rims are where they are sewn: 2 mm. */
+/** How far across a gap the facing wall may be: 3 cm. */
+export const WALL_REACH = 0.375
+/** A wall faces against the nearest surface when their normals meet at more than about 107°. */
+export const WALL_FACING = -0.3
 const SEW = 0.025
 /** The most a loose piece measures any way to go with the sheet as one shape: 4 cm. */
 const RIGID_SIZE = 0.5
@@ -180,6 +190,16 @@ export class ClothSim {
   private readonly plane: Float64Array
   private readonly planeV: Float64Array
   private readonly hasPlane: Uint8Array
+  // the wall across a gap from the nearest surface, facing it (an arm and the
+  // side it hangs by): the same four as the plane above, and the cloth's
+  // thickness each side when the gap is narrower than twice it
+  private readonly planeA2: Float64Array
+  private readonly planeB2: Float64Array
+  private readonly plane2: Float64Array
+  private readonly planeV2: Float64Array
+  private readonly hasPlane2: Uint8Array
+  private readonly near2: Int32Array
+  private readonly gapThick: Float64Array
   private havePrevBody = false
   // each particle's binding to the body's surface at rest: the triangle, the
   // point on it, and the offset from that point in the surface's own frame
@@ -668,6 +688,22 @@ export class ClothSim {
         spread()
       }
     }
+    // Patches: a pocket welded onto the panel it lies on, quilted to it (patches)
+    const patch = patches(rest, this.tris, edgeOpp, (q) => Number.isFinite(path[q]), (q, k) => (this.near0[q] < 0 ? NaN : rest0[this.near0[q] * 3 + k]))
+    if (patch.a.length) {
+      const n = this.stretchCount
+      const { a, b } = patch
+      this.conA = Int32Array.from([...this.conA.subarray(0, n), ...a, ...this.conA.subarray(n)])
+      this.conB = Int32Array.from([...this.conB.subarray(0, n), ...b, ...this.conB.subarray(n)])
+      this.conLen = Float64Array.from([...this.conLen.subarray(0, n), ...patch.len, ...this.conLen.subarray(n)])
+      this.stretchCount = n + a.length
+      this.edgeA = Int32Array.from([...this.edgeA, ...a])
+      this.edgeB = Int32Array.from([...this.edgeB, ...b])
+      for (let i = 0; i < a.length; i++) {
+        this.adjCount[a[i]]++
+        this.adjCount[b[i]]++
+      }
+    }
     this.maxDist = new Float64Array(P)
     for (let p = 0; p < P; p++) this.maxDist[p] = Number.isFinite(path[p]) ? this.options.freedom * path[p] : 0
 
@@ -678,7 +714,7 @@ export class ClothSim {
       const follow = followSheet(rest, this.tris, path)
       this.followTri = follow.tri
       this.followW = follow.w
-      const lay = layers(rest, this.tris, (q) => Number.isFinite(path[q]) && follow.tri[q * 3] < 0, off, sewn)
+      const lay = layers(rest, this.tris, (q) => Number.isFinite(path[q]) && follow.tri[q * 3] < 0, off, sewn, patch.tri)
       this.layerTri = lay.tri
       this.layerGap = lay.gap
     }
@@ -708,6 +744,13 @@ export class ClothSim {
     this.plane = new Float64Array(P * 6)
     this.planeV = new Float64Array(P * 3)
     this.hasPlane = new Uint8Array(P)
+    this.planeA2 = new Float64Array(P * 6)
+    this.planeB2 = new Float64Array(P * 6)
+    this.plane2 = new Float64Array(P * 6)
+    this.planeV2 = new Float64Array(P * 3)
+    this.hasPlane2 = new Uint8Array(P)
+    this.near2 = this.near0.slice()
+    this.gapThick = new Float64Array(P)
   }
 
   /** The sheet's tables, as built: what the compute solver (cloth-gpu.ts) is made from. */
@@ -1008,11 +1051,9 @@ export class ClothSim {
     const o = this.bary
     const R2 = REACH * REACH
     for (let p = 0; p < P; p++) {
-      // a particle that rides the surface never meets it
-      if (this.maxDist[p] === 0) {
-        this.hasPlane[p] = 0
-        continue
-      }
+      // one that rides the surface too: the skin under it can fold into the body
+      // at a bent joint, and it is kept out at the end of the frame
+      this.hasPlane2[p] = 0
       const px = x[p * 3]
       const py = x[p * 3 + 1]
       const pz = x[p * 3 + 2]
@@ -1074,7 +1115,112 @@ export class ClothSim {
       const q = p * 6
       this.planeOf(this.planeB, q, this.sPos, this.sNor, a, b, c, w0, w1, w2)
       this.planeOf(this.planeA, q, this.sPos0, this.sNor0, a, b, c, w0, w1, w2)
+      this.findWall(p, px, py, pz)
     }
+  }
+
+  /**
+   * Across a gap from the nearest surface, the wall facing it: the inner arm
+   * across from the side of the chest, the forearm across from the upper arm
+   * in a bent elbow. Of the body's surface facing against the nearest one's
+   * normal, the point nearest the particle, kept if the two face each other
+   * (a gap) and not away from each other (the two sides of a finger, which are
+   * a solid).
+   */
+  private findWall(p: number, px: number, py: number, pz: number): void {
+    const sPos = this.sPos
+    const sNor = this.sNor
+    const t = this.cTris
+    const o = this.bary
+    const q = p * 6
+    const B = this.planeB
+    const n1x = B[q + 3], n1y = B[q + 4], n1z = B[q + 5]
+    this.hasPlane2[p] = 0
+    const facing = (v: number) => sNor[v * 3] * n1x + sNor[v * 3 + 1] * n1y + sNor[v * 3 + 2] * n1z < WALL_FACING
+    // from last frame's wall, the place it lay over at rest and the nearest facing mark
+    let bv = -1
+    let bd = Infinity
+    const tryFrom = (v: number) => {
+      if (v < 0 || !facing(v)) return
+      const w = this.walkFacing(v, px, py, pz, n1x, n1y, n1z)
+      if (this.walkDist < bd) { bd = this.walkDist; bv = w }
+    }
+    tryFrom(this.near2[p])
+    tryFrom(this.near0[p])
+    let mark = -1
+    let md = Infinity
+    for (let m = 0; m < MARKS; m++) {
+      const v = this.marks[m]
+      if (!facing(v)) continue
+      const d = (sPos[v * 3] - px) ** 2 + (sPos[v * 3 + 1] - py) ** 2 + (sPos[v * 3 + 2] - pz) ** 2
+      if (d < md) { md = d; mark = v }
+    }
+    tryFrom(mark)
+    if (bv < 0 || bd > WALL_REACH * WALL_REACH) return
+    this.near2[p] = bv
+    let best = Infinity
+    let bt = -1
+    let w0 = 0, w1 = 0, w2 = 0
+    for (let j = this.vtStart[bv]; j < this.vtStart[bv + 1]; j++) {
+      const tri = this.vtList[j]
+      const a = t[tri] * 3
+      const b = t[tri + 1] * 3
+      const c = t[tri + 2] * 3
+      this.closest(sPos, a, b, c, px, py, pz)
+      const nx = sNor[a] * o[0] + sNor[b] * o[1] + sNor[c] * o[2]
+      const ny = sNor[a + 1] * o[0] + sNor[b + 1] * o[1] + sNor[c + 1] * o[2]
+      const nz = sNor[a + 2] * o[0] + sNor[b + 2] * o[1] + sNor[c + 2] * o[2]
+      if (nx * n1x + ny * n1y + nz * n1z >= WALL_FACING * Math.hypot(nx, ny, nz)) continue
+      const qx = sPos[a] * o[0] + sPos[b] * o[1] + sPos[c] * o[2]
+      const qy = sPos[a + 1] * o[0] + sPos[b + 1] * o[1] + sPos[c + 1] * o[2]
+      const qz = sPos[a + 2] * o[0] + sPos[b + 2] * o[1] + sPos[c + 2] * o[2]
+      const d = (qx - px) ** 2 + (qy - py) ** 2 + (qz - pz) ** 2
+      if (d < best) { best = d; bt = tri; w0 = o[0]; w1 = o[1]; w2 = o[2] }
+    }
+    if (bt < 0) return
+    const a = t[bt] * 3
+    const b = t[bt + 1] * 3
+    const c = t[bt + 2] * 3
+    const B2 = this.planeB2
+    this.planeOf(B2, q, sPos, sNor, a, b, c, w0, w1, w2)
+    // a gap: each wall faces the other
+    const gx = B2[q] - B[q], gy = B2[q + 1] - B[q + 1], gz = B2[q + 2] - B[q + 2]
+    const gap = gx * n1x + gy * n1y + gz * n1z
+    const back = -(gx * B2[q + 3] + gy * B2[q + 4] + gz * B2[q + 5])
+    if (gap <= 0 || back <= 0) return
+    this.planeOf(this.planeA2, q, this.sPos0, this.sNor0, a, b, c, w0, w1, w2)
+    this.hasPlane2[p] = 1
+    // narrower than the cloth on both sides: it lies in the middle
+    this.gapThick[p] = Math.min(this.options.thickness, Math.min(gap, back) / 2)
+  }
+
+  /** The walk, kept to the body's surface that faces against n. */
+  private walkFacing(from: number, px: number, py: number, pz: number, nx: number, ny: number, nz: number): number {
+    const sPos = this.sPos
+    const sNor = this.sNor
+    const t = this.cTris
+    let cur = from
+    let best = (sPos[cur * 3] - px) ** 2 + (sPos[cur * 3 + 1] - py) ** 2 + (sPos[cur * 3 + 2] - pz) ** 2
+    for (let step = 0; step < 24; step++) {
+      let next = cur
+      for (let j = this.vtStart[cur]; j < this.vtStart[cur + 1]; j++) {
+        const tri = this.vtList[j]
+        for (let e = 0; e < 3; e++) {
+          const v = t[tri + e]
+          if (v === cur) continue
+          if (sNor[v * 3] * nx + sNor[v * 3 + 1] * ny + sNor[v * 3 + 2] * nz >= WALL_FACING) continue
+          const d = (sPos[v * 3] - px) ** 2 + (sPos[v * 3 + 1] - py) ** 2 + (sPos[v * 3 + 2] - pz) ** 2
+          if (d < best) {
+            best = d
+            next = v
+          }
+        }
+      }
+      if (next === cur) break
+      cur = next
+    }
+    this.walkDist = best
+    return cur
   }
 
   private planeOf(dst: Float64Array, q: number, PS: Float64Array, NS: Float64Array, a: number, b: number, c: number, w0: number, w1: number, w2: number): void {
@@ -1090,16 +1236,19 @@ export class ClothSim {
 
   /** Keep every particle on the outer side of its plane, and drag it with the body. */
   private collide(): void {
+    this.collideWith(this.plane, this.planeV, this.hasPlane)
+    this.collideWith(this.plane2, this.planeV2, this.hasPlane2)
+  }
+
+  private collideWith(plane: Float64Array, pv: Float64Array, has: Uint8Array): void {
     const P = this.particleCount
     const x = this.x
     const prev = this.prev
-    const plane = this.plane
-    const pv = this.planeV
-    const thick = this.options.thickness
     const friction = this.havePrevBody ? this.options.friction : 0
     const maxDist = this.maxDist
     for (let p = 0; p < P; p++) {
-      if (!this.hasPlane[p] || maxDist[p] === 0) continue
+      if (!has[p] || maxDist[p] === 0) continue
+      const thick = this.hasPlane2[p] ? this.gapThick[p] : this.options.thickness
       const q = p * 6
       const i = p * 3
       const nx = plane[q + 3]
@@ -1135,6 +1284,7 @@ export class ClothSim {
     this.x.set(this.target1)
     this.vel.fill(0)
     this.near.set(this.near0)
+    this.near2.set(this.near0)
     this.havePrevBody = false
     this.started = true
   }
@@ -1213,7 +1363,21 @@ export class ClothSim {
           plane[q + 5] /= l
           for (let k = 0; k < 3; k++) planeV[p * 3 + k] = (planeB[q + k] - planeA[q + k]) / N
         }
-      } else plane.set(planeB)
+        const { plane2, planeA2, planeB2, planeV2 } = this
+        for (let p = 0; p < P; p++) {
+          if (!this.hasPlane2[p]) continue
+          const q = p * 6
+          for (let k = 0; k < 6; k++) plane2[q + k] = planeA2[q + k] + (planeB2[q + k] - planeA2[q + k]) * u
+          const l = Math.hypot(plane2[q + 3], plane2[q + 4], plane2[q + 5]) || 1
+          plane2[q + 3] /= l
+          plane2[q + 4] /= l
+          plane2[q + 5] /= l
+          for (let k = 0; k < 3; k++) planeV2[p * 3 + k] = (planeB2[q + k] - planeA2[q + k]) / N
+        }
+      } else {
+        plane.set(planeB)
+        this.plane2.set(this.planeB2)
+      }
 
       prev.set(x)
       const gh = o.gravity * h
@@ -1337,8 +1501,32 @@ export class ClothSim {
         }
       }
     }
+    if (collides) this.ridersOut()
     target0.set(target1)
     this.havePrevBody = true
+  }
+
+  /**
+   * Cloth that rides the skin is where the skin under it puts it, and where a
+   * bent elbow or a lowered arm folds that skin into the body, so would it be:
+   * at the end of the frame it is lifted back to the body's surface. It is
+   * worn on the skin, so it is lifted to the surface and no further.
+   */
+  private ridersOut(): void {
+    const x = this.x
+    for (let p = 0; p < this.particleCount; p++) {
+      if (this.maxDist[p] !== 0 || !this.hasPlane[p]) continue
+      const i = p * 3
+      const q = p * 6
+      for (const [pl, has] of [[this.planeB, this.hasPlane], [this.planeB2, this.hasPlane2]] as const) {
+        if (!has[p]) continue
+        const d = (x[i] - pl[q]) * pl[q + 3] + (x[i + 1] - pl[q + 1]) * pl[q + 4] + (x[i + 2] - pl[q + 2]) * pl[q + 5]
+        if (d >= 0 || d <= -DEEP) continue
+        x[i] -= pl[q + 3] * d
+        x[i + 1] -= pl[q + 4] * d
+        x[i + 2] -= pl[q + 5] * d
+      }
+    }
   }
 
   /**
@@ -1928,6 +2116,158 @@ function stitches(
 }
 
 /**
+ * Patches. A cloth tool's welded export joins a pocket to the panel it is sewn
+ * onto: the panel runs on whole under it, and along the pocket's seams an edge
+ * is shared by three triangles or more, the panel's two and the pocket's.
+ * Cut there, the piece falls into regions; the panel is the largest. A
+ * smaller region whose particles mostly lie over another region of the piece,
+ * within PATCH and toward the body, is a patch on it (a pocket, a front band,
+ * a collar on the neck). Left alone its panel pushes out between its particles
+ * and the two crumple through each other. Each of its particles is quilted to
+ * the panel triangle under it: an edge to each corner, at its rest length, so
+ * the patch keeps to the panel as it was made and the panel cannot bulge
+ * through it without stretching them. A fold or pleat has no seam and is not
+ * cut. `tri` gives each quilted particle its triangle (an offset into `tris`).
+ */
+function patches(
+  rest: Float64Array,
+  tris: Int32Array,
+  edgeOpp: Map<number, number[]>,
+  held: (p: number) => boolean,
+  body: (p: number, k: number) => number,
+): { a: number[]; b: number[]; len: number[]; tri: Int32Array } {
+  const P = rest.length / 3
+  const T = tris.length / 3
+  const tri = new Int32Array(P).fill(-1)
+  const none = { a: [], b: [], len: [], tri }
+  let seams = 0
+  for (const opp of edgeOpp.values()) if (opp.length > 2) seams++
+  if (!seams) return none
+  // regions: triangles joined across an edge of exactly two
+  const region = Int32Array.from({ length: T }, (_, t) => t)
+  const find = (t: number) => {
+    while (region[t] !== t) t = region[t] = region[region[t]]
+    return t
+  }
+  {
+    const first = new Map<number, number>()
+    for (let t = 0; t < T; t++)
+      for (let e = 0; e < 3; e++) {
+        const p = tris[t * 3 + e], q = tris[t * 3 + ((e + 1) % 3)]
+        const k = p < q ? p * P + q : q * P + p
+        if (edgeOpp.get(k)?.length !== 2) continue
+        const o = first.get(k)
+        if (o === undefined) first.set(k, t)
+        else region[find(t)] = find(o)
+      }
+  }
+  // the pieces regions belong to, and each piece's largest region: its panel
+  const piece = Int32Array.from({ length: P }, (_, p) => p)
+  const pieceOf = (p: number) => {
+    while (piece[p] !== p) p = piece[p] = piece[piece[p]]
+    return p
+  }
+  for (let t = 0; t < tris.length; t += 3) {
+    const a = pieceOf(tris[t])
+    piece[pieceOf(tris[t + 1])] = a
+    piece[pieceOf(tris[t + 2])] = a
+  }
+  const size = new Map<number, number>()
+  for (let t = 0; t < T; t++) size.set(find(t), (size.get(find(t)) ?? 0) + 1)
+  const panel = new Map<number, number>()
+  for (const [r, n] of size) {
+    const k = pieceOf(tris[r * 3])
+    const at = panel.get(k)
+    if (at === undefined || n > size.get(at)!) panel.set(k, r)
+  }
+  // each particle's regions: one, or several where it is on a seam
+  const regionOf = new Int32Array(P).fill(-1)
+  for (let t = 0; t < T; t++)
+    for (let e = 0; e < 3; e++) {
+      const p = tris[t * 3 + e]
+      const r = find(t)
+      regionOf[p] = regionOf[p] === -1 || regionOf[p] === r ? r : -2
+    }
+  // triangles in a grid, for the search under each particle
+  const CELL = 0.25
+  const key = (i: number, j: number, k: number) => (Math.imul(i, 73856093) ^ Math.imul(j, 19349663) ^ Math.imul(k, 83492791)) | 0
+  const grid = new Map<number, number[]>()
+  for (let p = 0; p < P; p++) {
+    const r = regionOf[p]
+    if (r < 0 || !held(p) || panel.get(pieceOf(p)) === r) continue
+    grid.set(key(Math.floor(rest[p * 3] / CELL), Math.floor(rest[p * 3 + 1] / CELL), Math.floor(rest[p * 3 + 2] / CELL)), [])
+  }
+  if (!grid.size) return none
+  for (let t = 0; t < tris.length; t += 3) {
+    const a = tris[t] * 3, b = tris[t + 1] * 3, c = tris[t + 2] * 3
+    const lo = [0, 1, 2].map((k) => Math.floor((Math.min(rest[a + k], rest[b + k], rest[c + k]) - PATCH) / CELL))
+    const hi = [0, 1, 2].map((k) => Math.floor((Math.max(rest[a + k], rest[b + k], rest[c + k]) + PATCH) / CELL))
+    for (let i = lo[0]; i <= hi[0]; i++)
+      for (let j = lo[1]; j <= hi[1]; j++)
+        for (let k = lo[2]; k <= hi[2]; k++) grid.get(key(i, j, k))?.push(t)
+  }
+  // the panel triangle under each particle of a smaller region
+  const under = new Int32Array(P).fill(-1)
+  const uv = new Float64Array(2)
+  const tried = new Map<number, number>()
+  const found = new Map<number, number>()
+  for (let p = 0; p < P; p++) {
+    const r = regionOf[p]
+    if (r < 0 || !held(p) || panel.get(pieceOf(p)) === r) continue
+    tried.set(r, (tried.get(r) ?? 0) + 1)
+    const x = rest[p * 3], y = rest[p * 3 + 1], z = rest[p * 3 + 2]
+    const bx = body(p, 0) - x, by = body(p, 1) - y, bz = body(p, 2) - z
+    const bl = Math.hypot(bx, by, bz)
+    if (!(bl > 1e-6)) continue
+    const mine = pieceOf(p)
+    let best = Math.min(PATCH * PATCH, bl * bl)
+    for (const t of grid.get(key(Math.floor(x / CELL), Math.floor(y / CELL), Math.floor(z / CELL)))!) {
+      if (find(t / 3) === r || pieceOf(tris[t]) !== mine) continue
+      if (!held(tris[t]) && !held(tris[t + 1]) && !held(tris[t + 2])) continue
+      const d = nearOnTriangle(rest, tris[t] * 3, tris[t + 1] * 3, tris[t + 2] * 3, x, y, z, uv)
+      if (d >= best) continue
+      const a = tris[t] * 3, b = tris[t + 1] * 3, c = tris[t + 2] * 3
+      const qx = rest[a] + (rest[b] - rest[a]) * uv[0] + (rest[c] - rest[a]) * uv[1] - x
+      const qy = rest[a + 1] + (rest[b + 1] - rest[a + 1]) * uv[0] + (rest[c + 1] - rest[a + 1]) * uv[1] - y
+      const qz = rest[a + 2] + (rest[b + 2] - rest[a + 2]) * uv[0] + (rest[c + 2] - rest[a + 2]) * uv[1] - z
+      const ql = Math.sqrt(d)
+      // under it: toward the body, not beside it
+      if (ql > 1e-9 && (qx * bx + qy * by + qz * bz) / (ql * bl) < PATCH_TOWARD) continue
+      best = d
+      under[p] = t
+    }
+    if (under[p] >= 0) found.set(r, (found.get(r) ?? 0) + 1)
+  }
+  // a region is a patch where most of it lies over its panel
+  const out = new Map<number, number>()
+  for (let p = 0; p < P; p++) {
+    const t = under[p]
+    if (t < 0) continue
+    const r = regionOf[p]
+    if ((found.get(r) ?? 0) < PATCH_SHARE * tried.get(r)!) continue
+    // all three corners, even of a triangle it lies over at one corner: it
+    // stands off the panel, so each edge has a length, and three hold it
+    // where one would let it swing round the point
+    for (let e = 0; e < 3; e++) {
+      const q = tris[t + e]
+      const k = p < q ? p * P + q : q * P + p
+      if (edgeOpp.has(k)) continue
+      out.set(k, Math.hypot(rest[q * 3] - rest[p * 3], rest[q * 3 + 1] - rest[p * 3 + 1], rest[q * 3 + 2] - rest[p * 3 + 2]))
+    }
+    tri[p] = t
+  }
+  const a: number[] = []
+  const b: number[] = []
+  const len: number[] = []
+  for (const [k, l] of out) {
+    a.push(Math.floor(k / P))
+    b.push(k % P)
+    len.push(l)
+  }
+  return { a, b, len, tri }
+}
+
+/**
  * Layers. A held particle that lies over other cloth (within LAYER of a
  * triangle) is given the triangle, the side of it the particle is on, and the
  * least gap it keeps: half the gap it is modelled at, so the rule is at rest in
@@ -1938,9 +2278,10 @@ function stitches(
  * overlap lies further from the body, and only it is given triangles of the
  * other; where a piece lies over itself the upper fold is told particle by
  * particle. A particle sewn inside a triangle keeps to its side of that one,
- * whichever piece is upper.
+ * whichever piece is upper, and so does a patch's particle of the panel
+ * triangle it is quilted to (`patch`, offsets into `tris`, -1 for none).
  */
-function layers(rest: Float64Array, tris: Int32Array, held: (p: number) => boolean, off: Float64Array, sewn: Sewn): { tri: Int32Array; gap: Float32Array } {
+function layers(rest: Float64Array, tris: Int32Array, held: (p: number) => boolean, off: Float64Array, sewn: Sewn, patch: Int32Array): { tri: Int32Array; gap: Float32Array } {
   const P = rest.length / 3
   const tri = new Int32Array(P * 3).fill(-1)
   const gap = new Float32Array(P * 2)
@@ -2011,7 +2352,7 @@ function layers(rest: Float64Array, tris: Int32Array, held: (p: number) => boole
   const pair = (a: number, b: number) => (a < b ? a * P + b : b * P + a)
   const uv = new Float64Array(2)
   for (let p = 0; p < P; p++) {
-    if (!held(p) || sewn.on[p]) continue
+    if (!held(p) || sewn.on[p] || patch[p] >= 0) continue
     const x = rest[p * 3], y = rest[p * 3 + 1], z = rest[p * 3 + 2]
     const mine = pieceOf(p)
     around[p] = p + 1
@@ -2049,10 +2390,16 @@ function layers(rest: Float64Array, tris: Int32Array, held: (p: number) => boole
     upper.set(k, (upper.get(k) ?? 0) + (mine < theirs ? further : -further))
   }
   for (let p = 0; p < P; p++) {
-    const t = sewn.on[p] ? sewn.tri[p] : over[p]
+    const t = sewn.on[p] ? sewn.tri[p] : patch[p] >= 0 ? patch[p] : over[p]
     if (t < 0 || !held(p)) continue
     const mine = pieceOf(p)
     const theirs = pieceOf(tris[t])
+    if (patch[p] >= 0 && !sewn.on[p]) {
+      // a patch keeps to its side of the panel it is quilted to
+      const up = above(p, t)
+      if (up !== 0) give(p, t, up)
+      continue
+    }
     if (mine === theirs) {
       // a piece over itself: the fold further from the body keeps off the other
       const up = above(p, t)

@@ -19,7 +19,7 @@
 // corrections, where the CPU solver walks them in order: the same cloth, summed
 // in parallel.
 
-import { type ClothSheet, DEEP, JUMP, MARKS, MAX_DT, MAX_STEPS, REACH, VEL_DAMP } from "./cloth"
+import { type ClothSheet, DEEP, JUMP, MARKS, MAX_DT, MAX_STEPS, REACH, VEL_DAMP, WALL_FACING, WALL_REACH } from "./cloth"
 
 /** Jacobi sweeps a substep, and how far each one moves a particle along its summed correction. */
 
@@ -46,7 +46,9 @@ struct Particle {
 struct Plane {
   ap: vec4f, an: vec4f,   // last pose
   bp: vec4f, bn: vec4f,   // this pose; bp.w: 1 when there is one
-  near: vec4u,
+  near: vec4u,            // x: the body vertex nearest, y: the facing wall's
+  ap2: vec4f, an2: vec4f, // the wall across a gap facing the plane; an2.w: the cloth's thickness each side
+  bp2: vec4f, bn2: vec4f, // bp2.w: 1 when there is one
 }
 const NONE = 0xffffffffu;
 `
@@ -62,29 +64,41 @@ fn skinPos(pos: vec3f, j: vec4u, w: vec4f) -> vec3f {
 `
 
 const COLLIDE_WGSL = /* wgsl */ `
-fn collide(xin: vec3f, prev: vec3f, pl: Plane, u: f32) -> vec3f {
-  if (F.collide <= 0.0 || pl.bp.w == 0.0) { return xin; }
-  var pp = pl.bp.xyz;
-  var n = pl.bn.xyz;
+// one plane: its point a, b at the last pose and this one, normals na, nb
+fn collideOne(xin: vec3f, prev: vec3f, a: vec3f, na: vec3f, b: vec3f, nb: vec3f, thick: f32, u: f32, friction: bool) -> vec3f {
+  var pp = b;
+  var n = nb;
   var pv = vec3f(0.0);
   var fr = 0.0;
   if ((F.flags & 4u) != 0u) {
-    pp = mix(pl.ap.xyz, pl.bp.xyz, u);
-    n = mix(pl.an.xyz, pl.bn.xyz, u);
+    pp = mix(a, b, u);
+    n = mix(na, nb, u);
     let l = length(n);
     if (l > 0.0) { n = n / l; }
-    pv = (pl.bp.xyz - pl.ap.xyz) / f32(F.N);
-    fr = F.friction;
+    pv = (b - a) / f32(F.N);
+    if (friction) { fr = F.friction; }
   }
   let d = dot(xin - pp, n);
-  if (d >= F.thick || d <= -F.deep) { return xin; }
-  var x = xin + n * (F.thick - d);
+  if (d >= thick || d <= -F.deep) { return xin; }
+  var x = xin + n * (thick - d);
   if (fr > 0.0) {
     var r = x - prev - pv;
     r -= n * dot(r, n);
     x -= r * fr;
   }
   return x;
+}
+// out of the nearest surface, and of the wall across a gap from it when there is one
+fn collideAll(xin: vec3f, prev: vec3f, pl: Plane, u: f32, friction: bool) -> vec3f {
+  if (F.collide <= 0.0 || pl.bp.w == 0.0) { return xin; }
+  let wall = pl.bp2.w != 0.0;
+  let thick = select(F.thick, pl.an2.w, wall);
+  var x = collideOne(xin, prev, pl.ap.xyz, pl.an.xyz, pl.bp.xyz, pl.bn.xyz, thick, u, friction);
+  if (wall) { x = collideOne(x, prev, pl.ap2.xyz, pl.an2.xyz, pl.bp2.xyz, pl.bn2.xyz, thick, u, friction); }
+  return x;
+}
+fn collide(xin: vec3f, prev: vec3f, pl: Plane, u: f32) -> vec3f {
+  return collideAll(xin, prev, pl, u, true);
 }
 `
 
@@ -231,7 +245,7 @@ fn surfacePoint(tri: u32, w: vec3f, off: vec3f) -> vec3f {
       ["ro", "bodyNor", "array<vec4f>"],
       ["ro", "bodyPos0", "array<vec4f>"],
       ["ro", "bodyNor0", "array<vec4f>"],
-      ["ro", "X", "array<vec4f>"],
+      ["rw", "X", "array<vec4f>"],
       ["rw", "planes", "array<Plane>"],
     ],
     code:
@@ -253,6 +267,28 @@ fn walk(start: u32, p: vec3f) -> Walk {
       for (var e = 0u; e < 3u; e++) {
         let v = topo[t + e];
         if (v == cur) { continue; }
+        let d = dist2(v, p);
+        if (d < best) { best = d; next = v; }
+      }
+    }
+    if (next == cur) { break; }
+    cur = next;
+  }
+  return Walk(cur, best);
+}
+// The walk, kept to the body's surface that faces against n.
+fn facing(v: u32, n: vec3f) -> bool { return dot(bodyNor[v].xyz, n) < ${WALL_FACING}; }
+fn walkFacing(start: u32, p: vec3f, n: vec3f) -> Walk {
+  var cur = start;
+  var best = dist2(cur, p);
+  for (var s = 0; s < 24; s++) {
+    var next = cur;
+    let j1 = topo[cur + 1u];
+    for (var j = topo[cur]; j < j1; j++) {
+      let t = F.bTris + topo[F.vtList + j];
+      for (var e = 0u; e < 3u; e++) {
+        let v = topo[t + e];
+        if (v == cur || !facing(v, n)) { continue; }
         let d = dist2(v, p);
         if (d < best) { best = d; next = v; }
       }
@@ -293,8 +329,9 @@ fn closest(a: vec3f, b: vec3f, c: vec3f, p: vec3f) -> vec3f {
       MAIN(`
   if (i >= F.P) { return; }
   let s = ps[i];
-  // a particle that rides the surface never meets it
-  if (s.pos.w == 0.0) { planes[i].bp.w = 0.0; return; }
+  // one that rides the surface too: the skin under it can fold into the body
+  // at a bent joint, and it is kept out at the end of the frame
+  planes[i].bp2.w = 0.0;
   let p = X[i].xyz;
   // from where it was last frame, and from the nearest mark: the nearer
   // wins, so a particle caught on the wrong limb finds the right one
@@ -337,7 +374,83 @@ fn closest(a: vec3f, b: vec3f, c: vec3f, p: vec3f) -> vec3f {
   l = length(n);
   if (l > 0.0) { n = n / l; }
   planes[i].ap = vec4f(bodyPos0[ia].xyz * bw.x + bodyPos0[ib].xyz * bw.y + bodyPos0[ic].xyz * bw.z, 1.0);
-  planes[i].an = vec4f(n, 0.0);`),
+  planes[i].an = vec4f(n, 0.0);
+
+  // Across a gap from the nearest surface, the wall facing it: the inner arm
+  // across from the side of the chest, the forearm across from the upper arm
+  // in a bent elbow. Kept if the two face each other (a gap), not away from
+  // each other (the two sides of a finger, a solid).
+  let n1 = planes[i].bn.xyz;
+  let c1 = planes[i].bp.xyz;
+  var wv = NONE;
+  var wd = 1e30;
+  let from2 = planes[i].near.y;
+  if (from2 != NONE && facing(from2, n1)) { let r = walkFacing(from2, p, n1); if (r.d < wd) { wd = r.d; wv = r.v; } }
+  let from0 = s.misc.y;
+  if (from0 != NONE && facing(from0, n1)) { let r = walkFacing(from0, p, n1); if (r.d < wd) { wd = r.d; wv = r.v; } }
+  var mark2 = NONE;
+  var md2 = 1e30;
+  for (var m = 0u; m < ${MARKS}u; m++) {
+    let v = topo[F.marks + m];
+    if (!facing(v, n1)) { continue; }
+    let d = dist2(v, p);
+    if (d < md2) { md2 = d; mark2 = v; }
+  }
+  if (mark2 != NONE) { let r = walkFacing(mark2, p, n1); if (r.d < wd) { wd = r.d; wv = r.v; } }
+  if (wv != NONE && wd <= ${WALL_REACH * WALL_REACH}) {
+    planes[i].near.y = wv;
+    var best2 = 1e30;
+    var bt2 = NONE;
+    var bw2 = vec3f(0.0);
+    let k1 = topo[wv + 1u];
+    for (var j = topo[wv]; j < k1; j++) {
+      let t = F.bTris + topo[F.vtList + j];
+      let ta = topo[t];
+      let tb = topo[t + 1u];
+      let tc = topo[t + 2u];
+      let o = closest(bodyPos[ta].xyz, bodyPos[tb].xyz, bodyPos[tc].xyz, p);
+      let tn = bodyNor[ta].xyz * o.x + bodyNor[tb].xyz * o.y + bodyNor[tc].xyz * o.z;
+      if (dot(tn, n1) >= ${WALL_FACING} * length(tn)) { continue; }
+      let q = bodyPos[ta].xyz * o.x + bodyPos[tb].xyz * o.y + bodyPos[tc].xyz * o.z - p;
+      let d = dot(q, q);
+      if (d < best2) { best2 = d; bt2 = t; bw2 = o; }
+    }
+    if (bt2 != NONE) {
+      let ja = topo[bt2];
+      let jb = topo[bt2 + 1u];
+      let jc = topo[bt2 + 2u];
+      var n2 = bodyNor[ja].xyz * bw2.x + bodyNor[jb].xyz * bw2.y + bodyNor[jc].xyz * bw2.z;
+      let l2 = length(n2);
+      if (l2 > 0.0) { n2 = n2 / l2; }
+      let c2 = bodyPos[ja].xyz * bw2.x + bodyPos[jb].xyz * bw2.y + bodyPos[jc].xyz * bw2.z;
+      let gap = dot(c2 - c1, n1);
+      let back = dot(c1 - c2, n2);
+      if (gap > 0.0 && back > 0.0) {
+        var m2 = bodyNor0[ja].xyz * bw2.x + bodyNor0[jb].xyz * bw2.y + bodyNor0[jc].xyz * bw2.z;
+        let lm = length(m2);
+        if (lm > 0.0) { m2 = m2 / lm; }
+        planes[i].bp2 = vec4f(c2, 1.0);
+        planes[i].bn2 = vec4f(n2, 0.0);
+        planes[i].ap2 = vec4f(bodyPos0[ja].xyz * bw2.x + bodyPos0[jb].xyz * bw2.y + bodyPos0[jc].xyz * bw2.z, 0.0);
+        // narrower than the cloth on both sides: it lies in the middle
+        planes[i].an2 = vec4f(m2, min(F.thick, min(gap, back) * 0.5));
+      }
+    }
+  }
+
+  // Cloth that rides the skin is where the skin under it puts it; lifted back
+  // to the body's surface where a bent joint folds that skin in, and no further.
+  if (s.pos.w == 0.0 && F.collide > 0.0) {
+    var x = p;
+    let d1 = dot(x - c1, n1);
+    if (d1 < 0.0 && d1 > -F.deep) { x -= n1 * d1; }
+    if (planes[i].bp2.w != 0.0) {
+      let n2 = planes[i].bn2.xyz;
+      let d2 = dot(x - planes[i].bp2.xyz, n2);
+      if (d2 < 0.0 && d2 > -F.deep) { x -= n2 * d2; }
+    }
+    X[i] = vec4f(x, 1.0);
+  }`),
   },
   {
     name: "predict",
@@ -440,21 +553,8 @@ fn closest(a: vec3f, b: vec3f, c: vec3f, p: vec3f) -> vec3f {
 // another where the body leaves it
 fn placed(q: u32) -> vec3f {
   if (ps[q].pos.w == 0.0) { return mix(target0[q].xyz, target1[q].xyz, U.at / f32(F.N)); }
-  let pl = planes[q];
   let xin = Xin[q].xyz;
-  if (F.collide <= 0.0 || pl.bp.w == 0.0) { return xin; }
-  var pp = pl.bp.xyz;
-  var n = pl.bn.xyz;
-  if ((F.flags & 4u) != 0u) {
-    let u = U.at / f32(F.N);
-    pp = mix(pl.ap.xyz, pl.bp.xyz, u);
-    n = mix(pl.an.xyz, pl.bn.xyz, u);
-    let l = length(n);
-    if (l > 0.0) { n = n / l; }
-  }
-  let d = dot(xin - pp, n);
-  if (d >= F.thick || d <= -F.deep) { return xin; }
-  return xin + n * (F.thick - d);
+  return collideAll(xin, xin, planes[q], U.at / f32(F.N), false);
 }
 ` +
       MAIN_ACTIVE(`
@@ -854,8 +954,8 @@ export class ClothGpu {
     const XA = make("positions, predicted", P * 16)
     const V = make("velocities", P * 16)
     const pnor = make("sheet normals", P * 16)
-    this.planesRest = new Uint32Array(P * 20)
-    for (let p = 0; p < P; p++) this.planesRest[p * 20 + 16] = t.near0[p]
+    this.planesRest = new Uint32Array(P * 36)
+    for (let p = 0; p < P; p++) this.planesRest[p * 36 + 16] = this.planesRest[p * 36 + 17] = t.near0[p]
     this.planesBuffer = make("planes", this.planesRest)
     const baseOrSpare = base ?? make("no morph base", 16)
 
