@@ -214,7 +214,7 @@ import { STOCKINGS_GRAPH } from "./graph/presets/stockings"
 import { METAL_GRAPH } from "./graph/presets/metal"
 import { CLOTH_SMOOTH_GRAPH } from "./graph/presets/cloth_smooth"
 import { CLOTH_ROUGH_GRAPH } from "./graph/presets/cloth_rough"
-import { ClothSim, type ClothOptions } from "./cloth"
+import { buildSheet, restoreSheet, type ClothOptions, type ClothSheet } from "./cloth"
 import { ClothGpu } from "./cloth-gpu"
 import {
   MOTION_BLUR_UNIFORM_FLOATS,
@@ -1268,6 +1268,8 @@ interface ModelInstance {
    *  model has one. `vertices` and `base` are those two as the model was bound,
    *  for when a sheet stops; `dt` is the time since the sheets last stepped,
    *  null when nothing has asked for a step. */
+  /** The sheet being built in a worker: the one whose result is kept. */
+  clothBuild?: { materials: string[]; colliders: string[]; options?: Partial<ClothOptions> }
   cloth?: {
     sims: Map<string, ClothGpu>
     /** The materials the one sheet is made of, their colliders and options: what a rebuild starts from. */
@@ -16931,10 +16933,12 @@ fn neutral(color: vec3f) -> vec3f {
    * Simulate materials of a model as cloth lying on its `colliders` (the names
    * of the body's materials). A model's cloth is ONE sheet: the materials given
    * are joined where they meet, and replace any it simulated before. The sheet
-   * starts where the skeleton has it. False when the model is missing or none
-   * of the materials has faces.
+   * is built in a worker, the model as it was meanwhile, and starts where the
+   * skeleton has it. Resolves true once it is simulated; false when the model
+   * is missing, none of the materials has faces, or a later setCloth or
+   * clearCloth of the model took its place.
    */
-  setCloth(modelName: string, material: string | readonly string[], colliders: readonly string[], options?: Partial<ClothOptions>): boolean {
+  async setCloth(modelName: string, material: string | readonly string[], colliders: readonly string[], options?: Partial<ClothOptions>): Promise<boolean> {
     const inst = this.modelInstances.get(modelName)
     if (!inst) return false
     const model = inst.model
@@ -16953,10 +16957,11 @@ fn neutral(color: vec3f) -> vec3f {
     }
     const dynamicBones = new Set<number>()
     for (const rb of model.getRigidbodies()) if (rb.type !== 0 && rb.boneIndex >= 0) dynamicBones.add(rb.boneIndex)
-    this.clearCloth(modelName)
     const skinning = model.getSkinning()
     const vertices = model.getVertices()
-    const sim = new ClothSim(
+    const build = { materials, colliders: [...colliders], options }
+    inst.clothBuild = build
+    const sim = await buildSheet(
       {
         vertices,
         indices: model.getIndices(),
@@ -16969,6 +16974,10 @@ fn neutral(color: vec3f) -> vec3f {
       },
       options,
     )
+    if (inst.clothBuild !== build || this.modelInstances.get(modelName) !== inst) return false
+    inst.clothBuild = undefined
+    // the sheet it wore until now gives way only here, so nothing drops to the bones in between
+    this.dropCloth(inst)
     let base: Float32Array<ArrayBuffer> | null = null
     if (inst.gpuMorph) {
       const V = vertices.length / 8
@@ -16995,23 +17004,35 @@ fn neutral(color: vec3f) -> vec3f {
 
   /**
    * Stop simulating a model's cloth: one material's, or all of it. Its vertices
-   * return to the skeleton; with one material taken out, the rest is one sheet
-   * again, started where the skeleton has it.
+   * return to the skeleton; with one material taken out, the rest is built as
+   * one sheet again and takes over when it is ready.
    */
   clearCloth(modelName: string, material?: string): void {
     const inst = this.modelInstances.get(modelName)
-    const cloth = inst?.cloth
-    if (!inst || !cloth) return
-    if (material !== undefined && !cloth.materials.includes(material)) return
+    if (!inst) return
+    // a sheet still being built is what the model is about to wear
+    const worn = inst.clothBuild ?? inst.cloth
+    if (!worn || (material !== undefined && !worn.materials.includes(material))) return
+    const rest = material === undefined ? [] : worn.materials.filter((name) => name !== material)
+    if (rest.length) {
+      void this.setCloth(modelName, rest, worn.colliders, worn.options)
+      return
+    }
+    inst.clothBuild = undefined
+    this.dropCloth(inst)
+  }
+
+  /** A model's sheet off it, its vertices back on the skeleton. */
+  private dropCloth(inst: ModelInstance): void {
+    const cloth = inst.cloth
+    if (!cloth) return
     for (const gpu of cloth.sims.values()) {
-      gpu.sim.restore(cloth.vertices, cloth.base ?? undefined)
+      restoreSheet(gpu.sim, cloth.vertices, cloth.base ?? undefined)
       this.uploadCloth(inst, gpu.sim)
       gpu.destroy()
     }
     if (inst.gpuMorph) inst.gpuMorph.dispatchNeeded = true
     inst.cloth = undefined
-    const rest = material === undefined ? [] : cloth.materials.filter((name) => name !== material)
-    if (rest.length) this.setCloth(modelName, rest, cloth.colliders, cloth.options)
   }
 
   /** The cloth materials a model simulates, each with how their one sheet is divided. */
@@ -17023,7 +17044,7 @@ fn neutral(color: vec3f) -> vec3f {
   }
 
   /** A cloth's vertices to the GPU: the vertex buffer, and the morph compute's base. */
-  private uploadCloth(inst: ModelInstance, sim: ClothSim): void {
+  private uploadCloth(inst: ModelInstance, sim: ClothSheet): void {
     const c = inst.cloth
     if (!c) return
     for (let r = 0; r < sim.runs.length; r += 2) {

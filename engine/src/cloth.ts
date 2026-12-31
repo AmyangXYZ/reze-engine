@@ -1765,3 +1765,56 @@ function followSheet(rest: Float64Array, tris: Int32Array, path: Float64Array): 
   }
   return { tri, w }
 }
+
+/** A built sheet as plain data: what the GPU solver is made from, and what a worker hands back. */
+export type ClothSheet = {
+  tables: ClothSim["tables"]
+  options: ClothOptions
+  particleCount: number
+  info: ClothSim["info"]
+  /** The sheet's vertices as runs of the vertex buffer: first, count, first, count… */
+  runs: number[]
+}
+
+export function sheetOf(sim: ClothSim): ClothSheet {
+  return { tables: sim.tables, options: sim.options, particleCount: sim.particleCount, info: sim.info, runs: sim.runs }
+}
+
+/** A sheet's vertices back where the model has them. `out` is the vertex array, `base` its morph base. */
+export function restoreSheet(sheet: ClothSheet, out: Float32Array, base?: Float32Array): void {
+  const { verts, bind } = sheet.tables
+  for (let i = 0; i < verts.length; i++) {
+    const v = verts[i]
+    for (let k = 0; k < 6; k++) out[v * STRIDE + k] = bind[v * STRIDE + k]
+    if (base) for (let k = 0; k < 3; k++) base[v * 5 + k] = bind[v * STRIDE + k]
+  }
+}
+
+/**
+ * The sheet of `src`, built in a worker so the page keeps drawing. Where a
+ * worker cannot start, it is built here.
+ */
+export function buildSheet(src: ClothSource, options?: Partial<ClothOptions>): Promise<ClothSheet> {
+  return new Promise((resolve) => {
+    const here = (why: unknown) => {
+      console.warn("[cloth] built on the main thread:", why)
+      resolve(sheetOf(new ClothSim(src, options)))
+    }
+    let worker: Worker
+    try {
+      worker = new Worker(new URL("./cloth-worker.js", import.meta.url), { type: "module" })
+    } catch (e) {
+      here(e)
+      return
+    }
+    worker.onmessage = (e: MessageEvent<ClothSheet>) => {
+      worker.terminate()
+      resolve(e.data)
+    }
+    worker.onerror = (e) => {
+      worker.terminate()
+      here(e.message)
+    }
+    worker.postMessage({ src, options })
+  })
+}

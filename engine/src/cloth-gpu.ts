@@ -19,7 +19,7 @@
 // corrections, where the CPU solver walks them in order: the same cloth, summed
 // in parallel.
 
-import { ClothSim, DEEP, JUMP, MARKS, MAX_DT, MAX_STEPS, REACH, VEL_DAMP } from "./cloth"
+import { type ClothSheet, DEEP, JUMP, MARKS, MAX_DT, MAX_STEPS, REACH, VEL_DAMP } from "./cloth"
 
 /** Jacobi sweeps a substep, and how far each one moves a particle along its summed correction. */
 
@@ -593,7 +593,7 @@ function rows(count: number, pairs: number[], width: number): { start: Uint32Arr
 export class ClothGpu {
   private readonly device: GPUDevice
   /** The sheet as built: its tables, its options and what it writes. */
-  readonly sim: ClothSim
+  readonly sim: ClothSheet
   private readonly buffers: GPUBuffer[] = []
   private readonly frameBuffer: GPUBuffer
   private readonly frameData = new ArrayBuffer(FRAME_WORDS * 4)
@@ -623,7 +623,7 @@ export class ClothGpu {
    * buffer (8 floats a vertex) and `base` its morph base (5 floats a vertex)
    * when it has one: all three need STORAGE usage.
    */
-  constructor(device: GPUDevice, sim: ClothSim, skin: GPUBuffer, vertices: GPUBuffer, base: GPUBuffer | null) {
+  constructor(device: GPUDevice, sim: ClothSheet, skin: GPUBuffer, vertices: GPUBuffer, base: GPUBuffer | null) {
     this.device = device
     this.sim = sim
     const t = sim.tables
