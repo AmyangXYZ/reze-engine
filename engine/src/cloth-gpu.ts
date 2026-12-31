@@ -10,7 +10,7 @@
 //   planes    the point of the body's surface nearest each free particle
 //   N times   predict (damping, gravity, drive, freedom, collision)
 //             relax   the stretch and bend constraints, K Jacobi sweeps
-//             finish  (collision, velocity)
+//             finish  (collision, layers, velocity)
 //   normals   the sheet's own
 //   write     positions and normals into the model's vertex buffer in bind
 //             space, so the skinning that draws it lands where it simulated
@@ -40,7 +40,8 @@ struct Particle {
   weights: vec4f,
   bindW: vec4f,    // weights on its triangle of the body; w: drive
   bindOff: vec4f,  // offset in that triangle's frame; w: drive a substep
-  misc: vec4u,     // triangle (offset into the body's), rest-nearest body vertex, edge count as f32 bits
+  misc: vec4u,     // triangle (offset into the body's), rest-nearest body vertex, edge count as f32 bits; w: how far along its layer triangle the rule holds, squared, as f32 bits
+  layer: vec4u,    // the triangle of another piece it lies over (x: 0xffffffff none); w: the least it keeps off it, signed by its side, as f32 bits
 }
 struct Plane {
   ap: vec4f, an: vec4f,   // last pose
@@ -434,9 +435,49 @@ fn closest(a: vec3f, b: vec3f, c: vec3f, p: vec3f) -> vec3f {
     ],
     code:
       COLLIDE_WGSL +
+      /* wgsl */ `
+// where a particle is in this step: one that rides the body is at its place,
+// another where the body leaves it
+fn placed(q: u32) -> vec3f {
+  if (ps[q].pos.w == 0.0) { return mix(target0[q].xyz, target1[q].xyz, U.at / f32(F.N)); }
+  let pl = planes[q];
+  let xin = Xin[q].xyz;
+  if (F.collide <= 0.0 || pl.bp.w == 0.0) { return xin; }
+  var pp = pl.bp.xyz;
+  var n = pl.bn.xyz;
+  if ((F.flags & 4u) != 0u) {
+    let u = U.at / f32(F.N);
+    pp = mix(pl.ap.xyz, pl.bp.xyz, u);
+    n = mix(pl.an.xyz, pl.bn.xyz, u);
+    let l = length(n);
+    if (l > 0.0) { n = n / l; }
+  }
+  let d = dot(xin - pp, n);
+  if (d >= F.thick || d <= -F.deep) { return xin; }
+  return xin + n * (F.thick - d);
+}
+` +
       MAIN_ACTIVE(`
   let prev = X[i].xyz;
-  let x = collide(Xin[i].xyz, prev, planes[i], (U.at / f32(F.N)));
+  var x = collide(Xin[i].xyz, prev, planes[i], (U.at / f32(F.N)));
+  // layers, last, so nothing after them puts a particle back through: one that
+  // lies over another piece keeps to its side of it
+  let lay = ps[i].layer;
+  if (lay.x != 0xffffffffu) {
+    let la = placed(lay.x);
+    let lb = placed(lay.y);
+    let lc = placed(lay.z);
+    let ln = cross(lb - la, lc - la);
+    let ll = length(ln);
+    if (ll > 1e-12) {
+      let nn = ln / ll;
+      let m = x - (la + lb + lc) / 3.0;
+      let gap = bitcast<f32>(lay.w);
+      let sd = select(1.0, -1.0, gap < 0.0);
+      let up = dot(m, nn) * sd;
+      if (up < abs(gap) && dot(m, m) - up * up <= bitcast<f32>(ps[i].misc.w)) { x += nn * ((abs(gap) - up) * sd); }
+    }
+  }
   let vt = (target1[i].xyz - target0[i].xyz) / (F.h * f32(F.N));
   X[i] = vec4f(x, 1.0);
   V[i] = vec4f(vt + ((x - prev) / F.h * F.velDamp - vt) * F.follow, 0.0);`),
@@ -671,11 +712,11 @@ export class ClothGpu {
     const topo = make("body topology", topoData)
 
     // the particles
-    const psData = new ArrayBuffer(P * 96)
+    const psData = new ArrayBuffer(P * 112)
     const psF = new Float32Array(psData)
     const psU = new Uint32Array(psData)
     for (let p = 0; p < P; p++) {
-      const a = p * 24
+      const a = p * 28
       const v = t.rep[p]
       for (let k = 0; k < 3; k++) {
         psF[a + k] = t.bind[v * 8 + k]
@@ -689,6 +730,11 @@ export class ClothGpu {
       psU[a + 20] = t.bindTri[p] < 0 ? 0xffffffff : t.bindTri[p]
       psU[a + 21] = t.near0[p]
       psF[a + 22] = t.adjCount[p]
+      psF[a + 23] = t.layerGap[p * 2 + 1]
+      psU[a + 24] = t.layerTri[p * 3] < 0 ? 0xffffffff : t.layerTri[p * 3]
+      psU[a + 25] = Math.max(0, t.layerTri[p * 3 + 1])
+      psU[a + 26] = Math.max(0, t.layerTri[p * 3 + 2])
+      psF[a + 27] = t.layerGap[p * 2]
     }
     const ps = make("particles", psU)
 
