@@ -214,7 +214,8 @@ import { STOCKINGS_GRAPH } from "./graph/presets/stockings"
 import { METAL_GRAPH } from "./graph/presets/metal"
 import { CLOTH_SMOOTH_GRAPH } from "./graph/presets/cloth_smooth"
 import { CLOTH_ROUGH_GRAPH } from "./graph/presets/cloth_rough"
-import { buildSheet, restoreSheet, type ClothOptions, type ClothSheet } from "./cloth"
+import { restoreSheet, type ClothOptions, type ClothSheet } from "./cloth"
+import { buildSheet } from "./cloth-build"
 import { ClothGpu } from "./cloth-gpu"
 import {
   MOTION_BLUR_UNIFORM_FLOATS,
