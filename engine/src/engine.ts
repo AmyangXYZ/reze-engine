@@ -28,6 +28,7 @@ import {
 } from "./asset-reader"
 import { SHADOW_DEPTH_SHADER_WGSL } from "./shaders/passes/shadow"
 import { ID_DEBUG_SHADER_WGSL } from "./shaders/passes/id-debug"
+import { DISPERSION_SHADER_WGSL } from "./shaders/passes/dispersion"
 import { AOV_PIXELS_WGSL, AOV_PIXEL_FIELDS, AOV_PIXEL_STRIDE, AOV_PROBE_HEAD, AOV_PROBE_STRIDE, AOV_PROBE_WGSL } from "./shaders/passes/aov"
 import { paramChanged, sampleParamTrack, type ParamKey, type ParamValue } from "./param-track"
 import {
@@ -891,6 +892,9 @@ export type ViewTransformOptions = {
 }
 
 export type ViewTransformName = "soft" | "neutral" | "aces" | "none"
+
+/** The dispersion pass's stretch at amount 1, set so red and blue land as far apart as in Blender's Lens Distortion at Dispersion 0.1. */
+const DISPERSION_FULL = 0.043
 
 export const DEFAULT_VIEW_TRANSFORM: ViewTransformOptions = {
   exposure: 0,
@@ -3963,6 +3967,76 @@ export class Engine {
   }
   getFilmGrain(): Readonly<{ amount: number }> {
     return this.grain
+  }
+
+  /** Lens dispersion: how much. */
+  private dispersion = { amount: 0 }
+  /** The finished frame, held for the dispersion pass to read: made while dispersion is on. */
+  private dispersionTarget: GPUTexture | null = null
+  private dispersionPipeline: GPURenderPipeline | null = null
+  private dispersionBindGroup: GPUBindGroup | null = null
+  private dispersionUniforms: GPUBuffer | null = null
+
+  /**
+   * Lens dispersion over the finished frame, 0–1: the colours of an edge pull
+   * apart along the radius, more toward the corners (shaders/passes/dispersion.ts).
+   *
+   * A property of the LENS, so it lands on everything the camera sees: the
+   * scene, its background and its effects. The editor's own overlays are drawn
+   * after it. 1 is Blender's Lens Distortion node at Dispersion 0.1.
+   *
+   * On, the frame is formed into a target of its own and read back in one more
+   * pass; at zero neither exists.
+   */
+  setDispersion(amount: number): void {
+    this.dispersion.amount = Math.min(Math.max(amount, 0), 1)
+    if (this.dispersionUniforms) this.device.queue.writeBuffer(this.dispersionUniforms, 0, new Float32Array([this.dispersion.amount * DISPERSION_FULL, 0, 0, 0]))
+    if (this.dispersion.amount === 0 && this.dispersionTarget) {
+      this.dispersionTarget.destroy()
+      this.dispersionTarget = null
+      this.dispersionBindGroup = null
+    }
+  }
+  getDispersion(): Readonly<{ amount: number }> {
+    return this.dispersion
+  }
+
+  /** The target the frame is formed into while dispersion is on, at the swapchain's size; null while it is off. */
+  private dispersionView(swapchain: GPUTexture): GPUTextureView | null {
+    if (this.dispersion.amount === 0) return null
+    if (!this.dispersionPipeline) {
+      const module = this.device.createShaderModule({ label: "dispersion", code: DISPERSION_SHADER_WGSL })
+      this.dispersionPipeline = this.device.createRenderPipeline({
+        label: "dispersion pipeline",
+        layout: "auto",
+        vertex: { module, entryPoint: "vs" },
+        fragment: { module, entryPoint: "fs", targets: [{ format: this.presentationFormat }] },
+        primitive: { topology: "triangle-list" },
+      })
+      this.dispersionUniforms = this.device.createBuffer({ label: "dispersion uniforms", size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
+      this.device.queue.writeBuffer(this.dispersionUniforms, 0, new Float32Array([this.dispersion.amount * DISPERSION_FULL, 0, 0, 0]))
+    }
+    const t = this.dispersionTarget
+    if (!t || t.width !== swapchain.width || t.height !== swapchain.height) {
+      t?.destroy()
+      this.dispersionTarget = this.device.createTexture({
+        label: "dispersion source",
+        size: [swapchain.width, swapchain.height],
+        format: this.presentationFormat,
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+      })
+      this.dispersionBindGroup = null
+    }
+    this.dispersionBindGroup ??= this.device.createBindGroup({
+      label: "dispersion bind group",
+      layout: this.dispersionPipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: this.dispersionTarget!.createView() },
+        { binding: 1, resource: this.bloomSampler },
+        { binding: 2, resource: { buffer: this.dispersionUniforms! } },
+      ],
+    })
+    return this.dispersionTarget!.createView()
   }
 
   /** The pixel filter: its width in pixels (0 off) and the 1D weights of
@@ -21597,9 +21671,12 @@ fn neutral(color: vec3f) -> vec3f {
       this.renderBloom(encoder)
 
     // Composite: HDR + bloom → view transform → swapchain.
-    const swapchainView = this.context.getCurrentTexture().createView()
+    const swapchain = this.context.getCurrentTexture()
+    const swapchainView = swapchain.createView()
+    // With dispersion on, the frame is formed into its own target and the pass below lays it on the swapchain.
+    const dispersed = this.dispersionView(swapchain)
     const compositeAttachment = (this.compositePassDescriptor.colorAttachments as GPURenderPassColorAttachment[])[0]
-    compositeAttachment.view = swapchainView
+    compositeAttachment.view = dispersed ?? swapchainView
     const cpass = encoder.beginRenderPass(this.compositePassDescriptor)
     const compositePipeline =
       this.viewTransform.gamma === 1.0 ? this.compositePipelineIdentity : this.compositePipelineGamma
@@ -21607,6 +21684,16 @@ fn neutral(color: vec3f) -> vec3f {
     cpass.setBindGroup(0, this.compositeBindGroup)
     cpass.draw(3)
     cpass.end()
+    if (dispersed) {
+      const dpass = encoder.beginRenderPass({
+        label: "dispersion",
+        colorAttachments: [{ view: swapchainView, clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: "clear", storeOp: "store" }],
+      })
+      dpass.setPipeline(this.dispersionPipeline!)
+      dpass.setBindGroup(0, this.dispersionBindGroup!)
+      dpass.draw(3)
+      dpass.end()
+    }
 
     // Over the finished frame, before the editor's own overlays: the whole
     // point is to see the id buffer instead of the scene.
