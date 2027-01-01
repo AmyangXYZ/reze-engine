@@ -2266,6 +2266,10 @@ interface EffectInstance {
   /** Calls rzSceneFrame: runs after every other field effect, at full
    *  resolution, reading their layers and carrying them forward. */
   filter: boolean
+  /** Calls rzSceneSoft: the pipeline of its `softFs` entry point, which
+   *  composes the sharp level of the engine's soft pyramid (renderFieldPass)
+   *  just before this filter draws. Null for every other effect. */
+  soft: GPURenderPipeline | null
   /** Which resolution pair this effect draws into: 0 full, 1 half. Its own
    *  declaration, not the scene's — see Engine.FIELD_SCALES. */
   fieldLayer: number
@@ -2960,6 +2964,15 @@ export class Engine {
   private fieldPageFgTexture: GPUTexture | null = null
   private fieldPageBgView: GPUTextureView | null = null
   private fieldPageFgView: GPUTextureView | null = null
+  /** rzSceneSoft's pyramid: the frame under the foreground layers at full
+   *  size, and a chain of halved levels filled by the mirror's 13-tap
+   *  downsample. ONE, shared: each filter that reads it composes level 0 and
+   *  refills the chain just before it draws (renderFieldPass). Held only while
+   *  such an effect is installed — see ensureFilterPage. */
+  private softTexture: GPUTexture | null = null
+  private softView: GPUTextureView | null = null
+  private softMipViews: GPUTextureView[] = []
+  private softBlurBindGroups: GPUBindGroup[] | null = null
   /** One per scale: the field shader reconstructs the full-res pixel it stands
    *  in for, so each pass needs its own (w, h, fullW, fullH). */
   private fieldUniformBuffers: GPUBuffer[] = []
@@ -5875,17 +5888,7 @@ fn neutral(color: vec3f) -> vec3f {
       this.readerHoldsPlane() ? 1 : 0,
     )
     if (blur <= 0 || this.mirrorMipCount < 2) return
-    if (!this.mirrorDownsamplePipeline) {
-      const module = this.device.createShaderModule({ label: "mirror downsample", code: MIRROR_DOWNSAMPLE_WGSL })
-      this.mirrorDownsamplePipeline = this.device.createRenderPipeline({
-        label: "mirror downsample pipeline",
-        layout: "auto",
-        vertex: { module, entryPoint: "vs" },
-        fragment: { module, entryPoint: "fs", targets: [{ format: this.hdrFormat }] },
-        primitive: { topology: "triangle-list" },
-      })
-    }
-    const downsample = this.mirrorDownsamplePipeline
+    const downsample = this.downsamplePipeline()
     if (!this.mirrorBlurBindGroups) {
       const layout = downsample.getBindGroupLayout(0)
       this.mirrorBlurBindGroups = []
@@ -6488,6 +6491,7 @@ fn neutral(color: vec3f) -> vec3f {
     this.createCastDistanceTargets()
     this.ensureFieldPairs(true)
     this.ensureFilterPage()
+    this.ensureSoftPyramid()
   }
 
   /**
@@ -6570,6 +6574,97 @@ fn neutral(color: vec3f) -> vec3f {
     this.fieldPageFgView = this.fieldPageFgTexture.createView()
   }
 
+  /**
+   * rzSceneSoft's pyramid, held only while an effect that calls it is
+   * installed: a full-res HDR target and a third again for its levels. Same
+   * lifetime rule as the filter's page, and made with it.
+   */
+  private ensureSoftPyramid(): void {
+    const wanted = !!this.device && this.fieldFullW > 0 && this.effects.some((e) => e.soft)
+    const w = Math.max(1, this.fieldFullW)
+    const h = Math.max(1, this.fieldFullH)
+    if (wanted && this.softTexture?.width === w && this.softTexture.height === h) return
+    this.softTexture?.destroy()
+    this.softTexture = null
+    this.softView = null
+    this.softMipViews = []
+    this.softBlurBindGroups = null
+    if (!wanted) return
+    // Down to about eight texels on the short side: the softest read is
+    // shapes of colour, and a level smaller than that is one colour.
+    const levels = Math.max(1, Math.min(9, Math.floor(Math.log2(Math.min(w, h))) - 2))
+    this.softTexture = this.device.createTexture({
+      label: "soft scene pyramid",
+      size: [w, h],
+      mipLevelCount: levels,
+      format: this.hdrFormat,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    })
+    this.softView = this.softTexture.createView()
+    for (let i = 0; i < levels; i++) {
+      this.softMipViews.push(this.softTexture.createView({ baseMipLevel: i, mipLevelCount: 1 }))
+    }
+  }
+
+  /** The 13-tap downsample the mirror's blur chain and the soft pyramid share. */
+  private downsamplePipeline(): GPURenderPipeline {
+    if (!this.mirrorDownsamplePipeline) {
+      const module = this.device.createShaderModule({ label: "mirror downsample", code: MIRROR_DOWNSAMPLE_WGSL })
+      this.mirrorDownsamplePipeline = this.device.createRenderPipeline({
+        label: "mirror downsample pipeline",
+        layout: "auto",
+        vertex: { module, entryPoint: "vs" },
+        fragment: { module, entryPoint: "fs", targets: [{ format: this.hdrFormat }] },
+        primitive: { topology: "triangle-list" },
+      })
+    }
+    return this.mirrorDownsamplePipeline
+  }
+
+  /**
+   * Fill the soft pyramid for one filter: its `softFs` composes the sharp
+   * level from the layers `group` reads, and the chain halves it down. Run
+   * just before that filter's own pass, which reads the result.
+   */
+  private renderSoftPyramid(encoder: GPUCommandEncoder, e: EffectInstance, group: GPUBindGroup): void {
+    if (!e.soft || this.softMipViews.length === 0) return
+    const compose = encoder.beginRenderPass({
+      label: "soft scene compose",
+      colorAttachments: [{ view: this.softMipViews[0], loadOp: "clear", storeOp: "store" }],
+    })
+    compose.setPipeline(e.soft)
+    compose.setBindGroup(0, group)
+    compose.draw(3)
+    compose.end()
+    const downsample = this.downsamplePipeline()
+    if (!this.softBlurBindGroups) {
+      const layout = downsample.getBindGroupLayout(0)
+      this.softBlurBindGroups = []
+      for (let i = 1; i < this.softMipViews.length; i++) {
+        this.softBlurBindGroups.push(
+          this.device.createBindGroup({
+            label: `soft scene level ${i}`,
+            layout,
+            entries: [
+              { binding: 0, resource: this.softMipViews[i - 1] },
+              { binding: 1, resource: this.bloomSampler },
+            ],
+          }),
+        )
+      }
+    }
+    for (let i = 1; i < this.softMipViews.length; i++) {
+      const p = encoder.beginRenderPass({
+        label: `soft scene level ${i}`,
+        colorAttachments: [{ view: this.softMipViews[i], loadOp: "clear", storeOp: "store" }],
+      })
+      p.setPipeline(downsample)
+      p.setBindGroup(0, this.softBlurBindGroups[i - 1])
+      p.draw(3)
+      p.end()
+    }
+  }
+
   /** Filters drawn this frame — the predicate renderFieldPass runs them by,
    *  shared with the composite uniform that says the half pair was consumed. */
   /**
@@ -6649,6 +6744,9 @@ fn neutral(color: vec3f) -> vec3f {
       owner: EffectInstance,
       grid: GPUTextureView,
       layers: readonly [GPUTextureView, GPUTextureView, GPUTextureView, GPUTextureView],
+      // What sits at the sky's binding: the world's sky, or rzSceneSoft's
+      // pyramid for the effect that reads it (the layout is at the cap).
+      skyView: GPUTextureView = sky,
     ) =>
       this.device.createBindGroup({
         label: "field layer bind group",
@@ -6684,7 +6782,7 @@ fn neutral(color: vec3f) -> vec3f {
           { binding: 1, resource: bloom },
           { binding: 4, resource: this.maskResolveView },
           { binding: FIELD_LIGHT_BINDING, resource: { buffer: this.lightUniformBuffer } },
-          { binding: FIELD_SKY_BINDING, resource: sky },
+          { binding: FIELD_SKY_BINDING, resource: skyView },
           { binding: FIELD_SKY_SAMPLER_BINDING, resource: this.materialSampler },
         ],
       })
@@ -6709,9 +6807,21 @@ fn neutral(color: vec3f) -> vec3f {
       }
       // Eight, in filterBindIndex order: read page × absorbs half × grid parity.
       const groups: GPUBindGroup[] = []
+      // A filter reading rzSceneSoft draws with the pyramid at the sky's slot…
+      const softSky = e.soft && this.softView ? this.softView : sky
       for (const read of [pairA, page]) {
         for (const h of [[none, none], half] as [GPUTextureView, GPUTextureView][]) {
-          for (const g of grids) groups.push(build(e, g, [read[0], read[1], h[0], h[1]]))
+          for (const g of grids) groups.push(build(e, g, [read[0], read[1], h[0], h[1]], softSky))
+        }
+      }
+      // …and composes the pyramid's sharp level with eight more, the same
+      // variants with the sky back in its slot: a pass may not bind the
+      // texture it is drawing into, read or not.
+      if (e.soft && this.softView) {
+        for (const read of [pairA, page]) {
+          for (const h of [[none, none], half] as [GPUTextureView, GPUTextureView][]) {
+            for (const g of grids) groups.push(build(e, g, [read[0], read[1], h[0], h[1]]))
+          }
         }
       }
       e.fieldBindGroups = groups
@@ -7286,7 +7396,12 @@ fn neutral(color: vec3f) -> vec3f {
     // A FILTER by what it calls, like every other mount property. rzSceneFrame
     // answers the frame with the other effects' layers in it, which is only
     // possible from a pass that runs after theirs — see renderFieldPass.
-    const filter = (hasBackground || hasForeground) && /\brzSceneFrame\s*\(/.test(wgsl)
+    const readsFrame = /\brzSceneFrame\s*\(/.test(wgsl)
+    // rzSceneSoft reads the frame too — blurred, and without the others'
+    // foreground layers — so it is a filter as well, one whose own foreground
+    // goes UNDER those layers unless it also read them through rzSceneFrame.
+    const soft = (hasBackground || hasForeground) && /\brzSceneSoft\s*\(/.test(wgsl)
+    const filter = (hasBackground || hasForeground) && (readsFrame || soft)
     // A kept frame is read by a field mount and by nothing else, and it rides
     // the grid's binding — so it needs the one and excludes the other.
     const keepsHistory = historyEntryPoint(wgsl)
@@ -7306,7 +7421,7 @@ fn neutral(color: vec3f) -> vec3f {
     }
     const fieldEffect =
       hasBackground || hasForeground
-        ? { wgsl: fieldWgsl, paramsDecl, hasBackground, hasForeground, gridSize, alias, trailCount: anchors.filter((a) => a.trail).length, filter, additiveLayer: d.additiveLayer, history: keepsHistory, reflection: d.reflection !== null }
+        ? { wgsl: fieldWgsl, paramsDecl, hasBackground, hasForeground, gridSize, alias, trailCount: anchors.filter((a) => a.trail).length, filter, soft, under: soft && !readsFrame, additiveLayer: d.additiveLayer, history: keepsHistory, reflection: d.reflection !== null }
         : null
     // No composite is built here. One used to be — a module and two pipelines
     // per effect, then dropped: the composite is static (no user code reaches
@@ -7321,6 +7436,7 @@ fn neutral(color: vec3f) -> vec3f {
       : FIELD_LAYER_BLEND
     let fieldPipeline: GPURenderPipeline | null = null
     let historyPipeline: GPURenderPipeline | null = null
+    let softPipeline: GPURenderPipeline | null = null
     if (fieldEffect) {
       const fieldSource = buildFieldShader({ ...fieldEffect, ids: mrtIdsEnabled() })
       const userLineOffset = fieldSource.slice(0, fieldSource.indexOf(fieldWgsl)).split("\n").length - 1
@@ -7377,6 +7493,18 @@ fn neutral(color: vec3f) -> vec3f {
             layout: this.fieldPipelineLayout,
             vertex: { module: fieldModule, entryPoint: "fieldVs" },
             fragment: { module: fieldModule, entryPoint: "historyFs", targets: [{ format: "rgba16float" }] },
+            primitive: { topology: "triangle-list" },
+            multisample: { count: 1 },
+          })
+        }
+        // And the soft pyramid's sharp level, a third: the frame under the
+        // foreground layers, into the pyramid's own format.
+        if (soft) {
+          softPipeline = await this.cachedRenderPipeline({
+            label: "soft scene compose pipeline",
+            layout: this.fieldPipelineLayout,
+            vertex: { module: fieldModule, entryPoint: "fieldVs" },
+            fragment: { module: fieldModule, entryPoint: "softFs", targets: [{ format: this.hdrFormat }] },
             primitive: { topology: "triangle-list" },
             multisample: { count: 1 },
           })
@@ -7589,6 +7717,7 @@ fn neutral(color: vec3f) -> vec3f {
         // resolution whatever it declared for itself.
         fieldLayer: filter ? 0 : d.fieldLayer,
         filter,
+        soft: softPipeline,
         fieldPipeline,
         fieldClock,
         // Filled by rebuildFieldBindGroup below, which needs the instance to
@@ -7801,6 +7930,7 @@ fn neutral(color: vec3f) -> vec3f {
     // points the composite and field groups at whatever this leaves.
     this.ensureFieldPairs()
     this.ensureFilterPage()
+    this.ensureSoftPyramid()
     // EVERY shared buffer, not only the field and composite groups. The mounts
     // above were built across awaits, and audio, a score or lyrics landing in
     // one of those gaps replaced its buffer and destroyed the old one — which
@@ -9126,11 +9256,14 @@ fn neutral(color: vec3f) -> vec3f {
     let read = plainFull
     filters.forEach((e, k) => {
       const write = read === pageA ? pageB : pageA
+      const variant = Engine.filterBindIndex(read === pageA ? 0 : 1, k === 0 && pairs.half, this.fieldParity(e))
+      // rzSceneSoft's pyramid, from the layers this filter is about to read.
+      if (e.soft && e.fieldBindGroups!.length > 8) this.renderSoftPyramid(encoder, e, e.fieldBindGroups![variant + 8])
       const pass = encoder.beginRenderPass({ label: "field layer (filter)", colorAttachments: attach(write) })
       pass.setPipeline(e.fieldPipeline!)
       pass.setBindGroup(
         0,
-        e.fieldBindGroups![Engine.filterBindIndex(read === pageA ? 0 : 1, k === 0 && pairs.half, this.fieldParity(e))],
+        e.fieldBindGroups![variant],
       )
       pass.draw(3)
       pass.end()

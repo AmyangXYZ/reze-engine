@@ -44,12 +44,20 @@
  * Clamp-to-edge is what stops a warped offset wrapping the far side of the
  * screen into the picture.
  */
+/** rzSceneSoft: what a pyramid level reads as. Measured on the picture (the
+ *  Gaussian that takes the sharp frame to the same gradient energy): level L,
+ *  read with _rzSoftLevel's four taps, is a sigma of this times 2^L pixels,
+ *  from level 1 up and within 3%. Below level 1 the read is a cross-fade from
+ *  the sharp frame, so sigma runs straight from 0 to twice this. */
+export const SOFT_LEVEL_SIGMA = "1.0"
+
 export function sceneTapApi(
   group: number,
   tex: number,
   samp: number,
   layers: readonly [number, number, number, number],
   reflection: boolean,
+  soft: boolean = false,
 ): string {
   return /* wgsl */ `
 @group(${group}) @binding(${tex}) var _rzSceneTex: texture_2d<f32>;
@@ -279,16 +287,73 @@ fn rzReflection(uv: vec2f, blur: f32) -> vec4f {
  * as its average rather than its texture).
  */
 fn rzSceneFrame(uv: vec2f) -> vec3f {
+  // The foreground layer over the frame — the composite's own order.
+  let lf = _rzLayerFg(uv);
+  return lf.rgb + _rzSceneBehind(uv) * (1.0 - lf.a);
+}
+
+/** The frame UNDER the other effects' foreground layers: the background layer
+ *  over the base, the scene over both. What rzSceneSoft's pyramid is made of. */
+fn _rzSceneBehind(uv: vec2f) -> vec3f {
   let a = clamp(rzSceneAlpha(uv), 0.0, 1.0);
   let bg = viewU[2];
   let bgA = select(0.0, 1.0, bg.w > 0.5);
-  // The background layer over the base, the scene over both, the foreground
-  // layer over the frame — the composite's own order.
   let lb = _rzLayerBg(uv);
   let under = lb.rgb + bg.rgb * bgA * (1.0 - lb.a);
-  let frame = rzSceneDisplay(uv) * a + under * (1.0 - a);
-  let lf = _rzLayerFg(uv);
-  return lf.rgb + frame * (1.0 - lf.a);
+  return rzSceneDisplay(uv) * a + under * (1.0 - a);
+}
+
+/**
+ * The scene OUT OF FOCUS: the scene over everything behind it (its background
+ * and the other effects' background layers), WITHOUT their foreground layers,
+ * blurred by \`blur\` — a Gaussian's sigma as a share of the frame's short
+ * side. 0 is the sharp picture; 0.01 is a soft focus; 0.05 is shapes of colour.
+ *
+ * One read, whatever the blur: the engine composes that picture once a frame
+ * and fills a chain of halved, low-passed levels under it (the colour pyramid
+ * every engine keeps for frosted glass), and this reads the two levels the
+ * blur falls between. Reading the frame around a pixel tap by tap costs the
+ * taps at every pixel, grains when they are few, and cannot know what is
+ * behind a soft edge.
+ *
+ * CALLING THIS MAKES THE EFFECT A FILTER, like rzSceneFrame — but one that goes
+ * UNDER the other effects' foregrounds instead of over them: it did not read
+ * them, so lyrics, frames and captions stay sharp on top of what it returns.
+ * (An effect calling both is an ordinary filter, over everything.)
+ *
+ * The pyramid rides the world sky's binding — the field layout is at the
+ * sampled-texture cap — so an effect that calls this reads its own soft
+ * picture from rzWorldSpecular. NOT INCLUDED, as in rzSceneFrame: depth of
+ * field, and an equirect background.
+ */
+fn rzSceneSoft(uv: vec2f, blur: f32) -> vec3f {
+  ${
+    soft
+      ? `let p = _rzTapUv(uv);
+  let dims = vec2f(textureDimensions(_rzSkyTex));
+  let top = f32(textureNumLevels(_rzSkyTex) - 1u);
+  // Sigma in pixels to a level — see SOFT_LEVEL_SIGMA.
+  let s = max(blur, 0.0) * min(dims.x, dims.y) / ${SOFT_LEVEL_SIGMA};
+  let lod = min(select(log2(max(s, 2.0)), s * 0.5, s < 2.0), top);
+  if (lod <= 0.0) { return textureSampleLevel(_rzSkyTex, _rzSceneSamp, p, 0.0).rgb; }
+  let l0 = floor(lod);
+  return mix(_rzSoftLevel(p, l0, dims), _rzSoftLevel(p, min(l0 + 1.0, top), dims), lod - l0);`
+      : "return _rzSceneBehind(uv);"
+  }
+}
+${
+  soft
+    ? `/** One level of the pyramid, read smoothly: four taps half a texel of that
+ *  level apart. Bilinear alone shows a coarse level's texels as squares. */
+fn _rzSoftLevel(p: vec2f, level: f32, dims: vec2f) -> vec3f {
+  if (level <= 0.0) { return textureSampleLevel(_rzSkyTex, _rzSceneSamp, p, 0.0).rgb; }
+  let t = 0.5 * exp2(level) / dims;
+  return 0.25 * (textureSampleLevel(_rzSkyTex, _rzSceneSamp, p + vec2f(t.x, t.y), level).rgb
+    + textureSampleLevel(_rzSkyTex, _rzSceneSamp, p + vec2f(-t.x, t.y), level).rgb
+    + textureSampleLevel(_rzSkyTex, _rzSceneSamp, p + vec2f(t.x, -t.y), level).rgb
+    + textureSampleLevel(_rzSkyTex, _rzSceneSamp, p + vec2f(-t.x, -t.y), level).rgb);
+}`
+    : ""
 }
 
 /**
@@ -327,6 +392,7 @@ fn rzSceneAlpha(uv: vec2f) -> f32 { return 0.0; }
 fn rzSceneDisplay(uv: vec2f) -> vec3f { return vec3f(0.0); }
 fn rzDisplay(c: vec3f) -> vec3f { return c; }
 fn rzSceneFrame(uv: vec2f) -> vec3f { return vec3f(0.0); }
+fn rzSceneSoft(uv: vec2f, blur: f32) -> vec3f { return vec3f(0.0); }
 fn rzReflection(uv: vec2f, blur: f32) -> vec4f { return vec4f(0.0); }
 fn rzBackground() -> vec4f { return vec4f(0.0); }
 /** The kept frame (historyStep) belongs to the field module, for the same reason. */

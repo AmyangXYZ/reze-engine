@@ -105,6 +105,13 @@ type CompositeEffectSource = {
   filter?: boolean
   /** `#layer additive`: how a filter's own output joins the layers it carries. */
   additiveLayer?: boolean
+  /** Calls rzSceneSoft — a filter that reads the engine's blurred pyramid of
+   *  the frame (riding the sky's binding) and has a `softFs` entry point, the
+   *  pass that composes the pyramid's sharp level. */
+  soft?: boolean
+  /** A filter that read the frame WITHOUT the foreground layers (rzSceneSoft
+   *  and not rzSceneFrame): its foreground goes under them, not over. */
+  under?: boolean
   /** Grid resolution when the effect declared `#grid`, else 0. */
   gridSize: number
   /** Defines `fn historyStep` — a frame-sized picture the effect keeps from one
@@ -969,9 +976,12 @@ export function buildFieldShader(effect: CompositeEffectSource): string {
   // scaled its alpha, so a filter faded to nothing passes the layers through
   // untouched.
   const carry = effect.filter
-    ? effect.additiveLayer
-      ? "out.bg = _rzCarryAdd(out.bg, _rzLayerBg(uv));\n  out.fg = _rzCarryAdd(out.fg, _rzLayerFg(uv));"
-      : "out.bg = _rzCarryOver(out.bg, _rzLayerBg(uv));\n  out.fg = _rzCarryOver(out.fg, _rzLayerFg(uv));"
+    ? effect.under
+      ? // It never read the foreground layers, so they stay on top of it.
+        "out.bg = _rzCarryOver(out.bg, _rzLayerBg(uv));\n  out.fg = _rzCarryUnder(out.fg, _rzLayerFg(uv));"
+      : effect.additiveLayer
+        ? "out.bg = _rzCarryAdd(out.bg, _rzLayerBg(uv));\n  out.fg = _rzCarryAdd(out.fg, _rzLayerFg(uv));"
+        : "out.bg = _rzCarryOver(out.bg, _rzLayerBg(uv));\n  out.fg = _rzCarryOver(out.fg, _rzLayerFg(uv));"
     : ""
   return (
     COMPOSITE_HEAD +
@@ -1004,7 +1014,7 @@ export function buildFieldShader(effect: CompositeEffectSource): string {
     // texel is CAST_FIELD_DIV of them and the accessor scales on the way out.
     // An author writes the width they mean and never learns how it is built.
     castDistanceApi(0, 26, "_rzGridSamp", CAST_FIELD_DIV) +
-    sceneTapApi(0, 27, 28, [29, 30, 31, 32], effect.reflection === true && effect.filter !== true) +
+    sceneTapApi(0, 27, 28, [29, 30, 31, 32], effect.reflection === true && effect.filter !== true, effect.soft === true) +
     historyApi(effect.history === true) +
     "\n// ── user effect (setEffect) ──\n" +
     effect.paramsDecl +
@@ -1031,6 +1041,10 @@ fn _rzCarryOver(own: vec4f, under: vec4f) -> vec4f {
 }
 fn _rzCarryAdd(own: vec4f, under: vec4f) -> vec4f {
   return vec4f(own.rgb * own.a + under.rgb, own.a + under.a);
+}
+/** The premultiplied layers it did NOT read, over a filter's own output. */
+fn _rzCarryUnder(own: vec4f, over: vec4f) -> vec4f {
+  return vec4f(over.rgb + own.rgb * own.a * (1.0 - over.a), over.a + own.a * (1.0 - over.a));
 }
 
 @vertex fn fieldVs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4f {
@@ -1065,7 +1079,7 @@ struct FieldOut {
   ${carry}
   return out;
 }
-${effect.history ? HISTORY_FS : ""}`
+${effect.history ? HISTORY_FS : ""}${effect.soft ? SOFT_FS : ""}`
   )
 }
 
@@ -1104,6 +1118,21 @@ const HISTORY_FS = /* wgsl */ `
   let fullSz = fieldU.zw;
   let uv = vec2f(fragCoord.x / fullSz.x, 1.0 - fragCoord.y / fullSz.y);
   return max(historyStep(uv, _rzFieldClock.x, _rzFieldClock.w), vec4f(0.0));
+}
+`
+
+/**
+ * rzSceneSoft's sharp level: the frame under the foreground layers, composed
+ * once at full resolution into level 0 of the engine's pyramid, just before
+ * the filter that reads it draws. The levels under it are the engine's own
+ * downsample; this is the only part that needs the effect's bindings (the
+ * layers it reads are the ones its filter pass reads).
+ */
+const SOFT_FS = /* wgsl */ `
+@fragment fn softFs(@builtin(position) fragCoord: vec4f) -> @location(0) vec4f {
+  let fullSz = fieldU.zw;
+  let uv = vec2f(fragCoord.x / fullSz.x, 1.0 - fragCoord.y / fullSz.y);
+  return vec4f(_rzSceneBehind(uv), 1.0);
 }
 `
 
