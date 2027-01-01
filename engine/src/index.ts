@@ -137,6 +137,7 @@ export {
   type BoneMorphOffset,
   type MaterialMorphOffset,
   type UvMorphOffset,
+  uniqueMaterialNames,
 } from "./model"
 export { Vec3, Quat, Mat4, easeInOut, type EulerOrder } from "./math"
 export type {

@@ -218,8 +218,42 @@ export interface Texture {
   name: string
 }
 
+/**
+ * Tells apart materials a file named alike. Every material of a shared name
+ * gets a numbered one, `体.001`, `体.002`… in file order, and keeps the file's
+ * name as `sourceName`; the bare shared name is then no material's, which is
+ * what lets a document written before this be read: there a shared name meant
+ * all of them (Model.expandMaterialNames). A number already taken by another
+ * material is skipped. Names in place, and the same list back.
+ */
+export function uniqueMaterialNames<T extends { name: string; sourceName?: string }>(materials: T[]): T[] {
+  const count = new Map<string, number>()
+  for (const m of materials) count.set(m.name, (count.get(m.name) ?? 0) + 1)
+  if (![...count.values()].some((n) => n > 1)) return materials
+  const taken = new Set(materials.map((m) => m.name))
+  const next = new Map<string, number>()
+  for (const m of materials) {
+    if ((count.get(m.name) ?? 0) < 2) continue
+    const base = m.name
+    let n = next.get(base) ?? 1
+    let name = `${base}.${String(n).padStart(3, "0")}`
+    while (taken.has(name)) name = `${base}.${String(++n).padStart(3, "0")}`
+    next.set(base, n + 1)
+    taken.add(name)
+    m.sourceName = base
+    m.name = name
+  }
+  return materials
+}
+
 export interface Material {
+  /** Unique within its model. A file may give several materials one name (PMX
+   *  allows it, and split meshes export that way): each of those is told apart
+   *  as `name.001`, `name.002`… in file order (uniqueMaterialNames), so a name
+   *  always means one material. */
   name: string
+  /** The name the file gave it, when it shared that name with others. */
+  sourceName?: string
   diffuse: [number, number, number, number]
   specular: [number, number, number]
   ambient: [number, number, number]
@@ -741,7 +775,7 @@ export class Model {
     this.vertexCount = vertexData.length / VERTEX_STRIDE
     this.indexData = indexData
     this.textures = textures
-    this.materials = materials
+    this.materials = uniqueMaterialNames(materials)
     this.skeleton = skeleton
     this.skinning = skinning
     this.morphing = morphing
@@ -1210,6 +1244,26 @@ export class Model {
 
   getTextures(): Texture[] {
     return this.textures
+  }
+
+  /**
+   * Material names as a document saved them, as this model has them now. A name
+   * several materials shared in the file (each is now `name.001`…) stands for
+   * all of them, which is what it meant when it was saved; any other name is
+   * itself. No name twice.
+   */
+  expandMaterialNames(names: readonly string[]): string[] {
+    const own = new Set(this.materials.map((m) => m.name))
+    const out = new Set<string>()
+    for (const name of names) {
+      if (own.has(name)) out.add(name)
+      else {
+        const shared = this.materials.filter((m) => m.sourceName === name)
+        if (shared.length) for (const m of shared) out.add(m.name)
+        else out.add(name)
+      }
+    }
+    return [...out]
   }
 
   getMaterials(): Material[] {
