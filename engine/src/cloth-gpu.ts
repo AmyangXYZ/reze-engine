@@ -50,6 +50,10 @@ struct Plane {
   ap2: vec4f, an2: vec4f, // the wall across a gap facing the plane; an2.w: the cloth's thickness each side
   bp2: vec4f, bn2: vec4f, // bp2.w: 1 when there is one
 }
+// Where the skeleton puts a particle, and its weighted bones' 3x3 there (a, b,
+// c: its columns). Their w: how the skeleton turned about the place since the
+// last pose, as axis times angle.
+struct Place { pos: vec4f, a: vec4f, b: vec4f, c: vec4f }
 const NONE = 0xffffffffu;
 `
 
@@ -171,7 +175,8 @@ const PASSES: Pass[] = [
       ["ro", "topo", "array<u32>"],
       ["ro", "bodyPos", "array<vec4f>"],
       ["ro", "bodyNor", "array<vec4f>"],
-      ["rw", "target1", "array<vec4f>"],
+      ["rw", "target1", "array<Place>"],
+      ["ro", "target0", "array<Place>"],
     ],
     code:
       SKIN_WGSL +
@@ -205,22 +210,38 @@ fn surfacePoint(tri: u32, w: vec3f, off: vec3f) -> vec3f {
     let q = surfacePoint(s.misc.x, s.bindW.xyz, s.bindOff.xyz);
     if (k >= 0.999) { o = q; } else { o = mix(o, q, k); }
   }
-  target1[i] = vec4f(o, 1.0);`),
+  // the skeleton's turn about the place since the last pose: the rotation in
+  // L * inverse(L0), its skew half (the sine of the angle: a frame turns far
+  // less than a right angle)
+  var L = mat3x3f(vec3f(0.0), vec3f(0.0), vec3f(0.0));
+  for (var b = 0u; b < 4u; b++) {
+    let w = s.weights[b];
+    if (w > 0.0) { let m = skin[s.joints[b]]; L += mat3x3f(m[0].xyz * w, m[1].xyz * w, m[2].xyz * w); }
+  }
+  var turn = vec3f(0.0);
+  let last = target0[i];
+  let r0 = cross(last.b.xyz, last.c.xyz);
+  let det = dot(last.a.xyz, r0);
+  if ((F.flags & 1u) == 0u && abs(det) > 1e-9) {
+    let M = L * transpose(mat3x3f(r0, cross(last.c.xyz, last.a.xyz), cross(last.a.xyz, last.b.xyz)));
+    turn = vec3f(M[1].z - M[2].y, M[2].x - M[0].z, M[0].y - M[1].x) * (0.5 / det);
+  }
+  target1[i] = Place(vec4f(o, 1.0), vec4f(L[0], turn.x), vec4f(L[1], turn.y), vec4f(L[2], turn.z));`),
   },
   {
     name: "carry",
     bindings: [
       ["uniform", "F", "Frame"],
-      ["ro", "target0", "array<vec4f>"],
-      ["ro", "target1", "array<vec4f>"],
+      ["ro", "target0", "array<Place>"],
+      ["ro", "target1", "array<Place>"],
       ["rw", "X", "array<vec4f>"],
       ["rw", "V", "array<vec4f>"],
       ["ro", "ps", "array<Particle>"],
     ],
     code: MAIN(`
   if (i >= F.P) { return; }
-  let t1 = target1[i].xyz;
-  let d = t1 - target0[i].xyz;
+  let t1 = target1[i].pos.xyz;
+  let d = t1 - target0[i].pos.xyz;
   let far = max(abs(d.x), max(abs(d.y), abs(d.z))) > ${JUMP};
   if ((F.flags & 1u) != 0u || far) {
     X[i] = vec4f(t1, 1.0);
@@ -462,8 +483,8 @@ fn closest(a: vec3f, b: vec3f, c: vec3f, p: vec3f) -> vec3f {
       ["ro", "V", "array<vec4f>"],
       ["ro", "X", "array<vec4f>"],
       ["rw", "XA", "array<vec4f>"],
-      ["ro", "target0", "array<vec4f>"],
-      ["ro", "target1", "array<vec4f>"],
+      ["ro", "target0", "array<Place>"],
+      ["ro", "target1", "array<Place>"],
       ["ro", "planes", "array<Plane>"],
     ],
     code:
@@ -471,7 +492,7 @@ fn closest(a: vec3f, b: vec3f, c: vec3f, p: vec3f) -> vec3f {
       MAIN_ACTIVE(`
   let s = ps[i];
   let md = s.pos.w;
-  let tg = mix(target0[i].xyz, target1[i].xyz, (U.at / f32(F.N)));
+  let tg = mix(target0[i].pos.xyz, target1[i].pos.xyz, (U.at / f32(F.N)));
   var v = V[i].xyz;
   // the sheet's own damping: neighbours settle toward one velocity
   if (F.damping > 0.0) {
@@ -505,12 +526,12 @@ fn closest(a: vec3f, b: vec3f, c: vec3f, p: vec3f) -> vec3f {
       ["ro", "ps", "array<Particle>"],
       ["ro", "batches", "array<u32>"],
       ["rw", "XA", "array<vec4f>"],
-      ["ro", "target0", "array<vec4f>"],
-      ["ro", "target1", "array<vec4f>"],
+      ["ro", "target0", "array<Place>"],
+      ["ro", "target1", "array<Place>"],
     ],
     code: MAIN(`
   if (i >= K.count) { return; }
-  let e = (K.base + i) * 4u;
+  let e = (K.base + i) * 8u;
   let a = batches[e];
   let b = batches[e + 1u];
   let pa = ps[a];
@@ -520,12 +541,26 @@ fn closest(a: vec3f, b: vec3f, c: vec3f, p: vec3f) -> vec3f {
   let wb = select(1.0, 0.0, pb.pos.w == 0.0);
   var xa = XA[a].xyz;
   var xb = XA[b].xyz;
-  if (wa == 0.0) { xa = mix(target0[a].xyz, target1[a].xyz, U.at / f32(F.N)); }
-  if (wb == 0.0) { xb = mix(target0[b].xyz, target1[b].xyz, U.at / f32(F.N)); }
+  if (wa == 0.0) { xa = mix(target0[a].pos.xyz, target1[a].pos.xyz, U.at / f32(F.N)); }
+  if (wb == 0.0) { xb = mix(target0[b].pos.xyz, target1[b].pos.xyz, U.at / f32(F.N)); }
   let dv = xb - xa;
   let d = length(dv);
   if (d < 1e-9) { return; }
-  var lam = (d - bitcast<f32>(batches[e + 2u])) / (wa + wb + select(F.stretchW, F.bendW, batches[e + 3u] == 1u)) / d;
+  var len = bitcast<f32>(batches[e + 2u]);
+  // A fold has a side: folded the wrong way up (its far corner on the other
+  // side of its hinge), a bend is held to its mirror length, which is past
+  // flat, and past flat it is its own fold again. No constraint of this batch
+  // moves the hinge's ends.
+  let ha = batches[e + 4u];
+  if (ha != NONE) {
+    let hb = batches[e + 5u];
+    var xh = XA[ha].xyz;
+    var xk = XA[hb].xyz;
+    if (ps[ha].pos.w == 0.0) { xh = mix(target0[ha].pos.xyz, target1[ha].pos.xyz, U.at / f32(F.N)); }
+    if (ps[hb].pos.w == 0.0) { xk = mix(target0[hb].pos.xyz, target1[hb].pos.xyz, U.at / f32(F.N)); }
+    if (dot(cross(xk - xh, xa - xh), xb - xh) < 0.0) { len = bitcast<f32>(batches[e + 6u]); }
+  }
+  var lam = (d - len) / (wa + wb + select(F.stretchW, F.bendW, batches[e + 3u] == 1u)) / d;
   // Cloth that hugs the body is worn stretched over it: squeezed, it slackens
   // where loose cloth would buckle into a fold.
   if (lam < 0.0) { lam *= 1.0 - F.slack * max(pa.bindW.w, pb.bindW.w); }
@@ -541,8 +576,8 @@ fn closest(a: vec3f, b: vec3f, c: vec3f, p: vec3f) -> vec3f {
       ["ro", "Xin", "array<vec4f>"],
       ["rw", "X", "array<vec4f>"],
       ["rw", "V", "array<vec4f>"],
-      ["ro", "target0", "array<vec4f>"],
-      ["ro", "target1", "array<vec4f>"],
+      ["ro", "target0", "array<Place>"],
+      ["ro", "target1", "array<Place>"],
       ["ro", "planes", "array<Plane>"],
       ["ro", "cons", "array<u32>"],
     ],
@@ -552,7 +587,7 @@ fn closest(a: vec3f, b: vec3f, c: vec3f, p: vec3f) -> vec3f {
 // where a particle is in this step: one that rides the body is at its place,
 // another where the body leaves it
 fn placed(q: u32) -> vec3f {
-  if (ps[q].pos.w == 0.0) { return mix(target0[q].xyz, target1[q].xyz, U.at / f32(F.N)); }
+  if (ps[q].pos.w == 0.0) { return mix(target0[q].pos.xyz, target1[q].pos.xyz, U.at / f32(F.N)); }
   let xin = Xin[q].xyz;
   return collideAll(xin, xin, planes[q], U.at / f32(F.N), false);
 }
@@ -598,9 +633,16 @@ fn layerPush(q: u32, xq: vec3f) -> vec4f {
     met += r.w;
   }
   if (met > 0.0) { x += push.xyz / met; }
-  let vt = (target1[i].xyz - target0[i].xyz) / (F.h * f32(F.N));
+  // What a particle's motion is measured against is the skeleton's motion
+  // where the particle IS: its place's, and the turn of the skeleton about
+  // that place carrying the particle's offset round with it. Against the
+  // place's motion alone, cloth on a turning body trails the turn and winds in.
+  let t0 = target0[i].pos.xyz;
+  let t1 = target1[i];
+  let turn = vec3f(t1.a.w, t1.b.w, t1.c.w);
+  let vt = (t1.pos.xyz - t0 + cross(turn, x - mix(t0, t1.pos.xyz, U.at / f32(F.N)))) / (F.h * f32(F.N));
   X[i] = vec4f(x, 1.0);
-  V[i] = vec4f(vt + ((x - prev) / F.h * F.velDamp - vt) * F.follow, 0.0);`),
+  V[i] = vec4f(vt + ((x - prev) / F.h - vt) * (F.follow * F.velDamp), 0.0);`),
   },
   {
     name: "normals",
@@ -878,10 +920,13 @@ export class ClothGpu {
       if (held.has(a < b ? `${a},${b}` : `${b},${a}`)) continue
       pairs.push(a, b, 0, 2, b, a, 0, 2)
     }
-    // The constraints in batches that share no simulated particle (a greedy
-    // colouring), so a batch is solved at once, in place.
-    const usedLo = new Uint32Array(P)
-    const usedHi = new Uint32Array(P)
+    // The constraints in batches (a greedy colouring), so a batch is solved at
+    // once, in place: no two of a batch move the same simulated particle, and
+    // none moves a particle another reads (a bend reads its hinge's ends).
+    // Eight words a constraint: its ends, length, kind, and for a bend with a
+    // side its hinge's ends and mirror length.
+    const moved = [new Uint32Array(P), new Uint32Array(P)]
+    const read = [new Uint32Array(P), new Uint32Array(P)]
     const byBatch: number[][] = []
     for (let c = 0; c < t.conA.length; c++) {
       const a = t.conA[c]
@@ -889,30 +934,44 @@ export class ClothGpu {
       const la = t.maxDist[a] !== 0
       const lb = t.maxDist[b] !== 0
       if (!la && !lb) continue
-      const lo = ((la ? usedLo[a] : 0) | (lb ? usedLo[b] : 0)) >>> 0
-      const hi = ((la ? usedHi[a] : 0) | (lb ? usedHi[b] : 0)) >>> 0
+      const sided = c >= t.stretchCount && t.hingeA[c] >= 0
+      const ha = sided ? t.hingeA[c] : -1
+      const hb = sided ? t.hingeB[c] : -1
+      // taken: the batches that move or read what this one moves, or move what it reads
+      const taken = [0, 0]
+      for (let w = 0; w < 2; w++) {
+        let m = 0
+        if (la) m |= moved[w][a] | read[w][a]
+        if (lb) m |= moved[w][b] | read[w][b]
+        if (sided) m |= moved[w][ha] | moved[w][hb]
+        taken[w] = m >>> 0
+      }
+      const [lo, hi] = taken
       let k = lo !== 0xffffffff ? Math.clz32(~lo & (lo + 1)) ^ 31 : 32 + (Math.clz32(~hi & (hi + 1)) ^ 31)
       if (k > 63) k = 63
-      if (k < 32) {
-        if (la) usedLo[a] |= 1 << k
-        if (lb) usedLo[b] |= 1 << k
-      } else {
-        if (la) usedHi[a] |= 1 << (k - 32)
-        if (lb) usedHi[b] |= 1 << (k - 32)
+      const w = k < 32 ? 0 : 1
+      const bit = 1 << (k & 31)
+      if (la) moved[w][a] |= bit
+      if (lb) moved[w][b] |= bit
+      if (sided) {
+        read[w][ha] |= bit
+        read[w][hb] |= bit
       }
       lenBits[0] = t.conLen[c]
-      ;(byBatch[k] ??= []).push(a, b, lenWord[0], c < t.stretchCount ? 0 : 1)
+      const len = lenWord[0]
+      lenBits[0] = sided ? t.conMirror[c] : 0
+      ;(byBatch[k] ??= []).push(a, b, len, c < t.stretchCount ? 0 : 1, sided ? ha : 0xffffffff, sided ? hb : 0xffffffff, lenWord[0], 0)
     }
     const batchList: number[] = []
     const batchData = new Uint32Array(Math.max(byBatch.length, 1) * (STEP_STRIDE / 4))
     for (let k = 0; k < byBatch.length; k++) {
       const rowsOf = byBatch[k] ?? []
-      batchData[k * (STEP_STRIDE / 4)] = batchList.length / 4
-      batchData[k * (STEP_STRIDE / 4) + 1] = rowsOf.length / 4
-      this.batchCounts.push(rowsOf.length / 4)
+      batchData[k * (STEP_STRIDE / 4)] = batchList.length / 8
+      batchData[k * (STEP_STRIDE / 4) + 1] = rowsOf.length / 8
+      this.batchCounts.push(rowsOf.length / 8)
       for (const v of rowsOf) batchList.push(v)
     }
-    const batches = make("constraint batches", new Uint32Array(batchList.length ? batchList : [0, 0, 0, 0]))
+    const batches = make("constraint batches", new Uint32Array(batchList.length ? batchList : [0, 0, 0, 0, 0, 0, 0, 0]))
     const batchBuffer = make("batch ranges", batchData, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST)
     const con = rows(P, pairs, 3)
     // then the particles that are simulated
@@ -975,7 +1034,7 @@ export class ClothGpu {
     // state
     const bodyPos = [make("body positions a", S * 16), make("body positions b", S * 16)]
     const bodyNor = [make("body normals a", S * 16), make("body normals b", S * 16)]
-    const target = [make("places a", P * 16), make("places b", P * 16)]
+    const target = [make("places a", P * 64), make("places b", P * 64)]
     const X = make("positions", P * 16, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC)
     this.positions = X
     const XA = make("positions, predicted", P * 16)

@@ -151,6 +151,11 @@ export class ClothSim {
   private conA: Int32Array
   private conB: Int32Array
   private conLen: Float64Array
+  /** A bend constraint's hinge, its ends ordered so the far corner is on the positive side at rest (-1: none). */
+  private hingeA!: Int32Array
+  private hingeB!: Int32Array
+  /** The length across a bend's hinge folded the other way, reached through flat. */
+  private conMirror!: Float64Array
   private stretchCount: number
   /** Stretch edges for the internal damping: all of them, attached ends included. */
   private edgeA: Int32Array
@@ -170,6 +175,11 @@ export class ClothSim {
   private readonly vel: Float64Array
   private readonly target0: Float64Array
   private readonly target1: Float64Array
+  /** How the skeleton turns what is around each particle: its weighted bones' 3x3, last pose and this. */
+  private readonly lin0: Float64Array
+  private readonly lin1: Float64Array
+  /** The turn from the last pose to this one, as a rotation vector: axis times angle. */
+  private readonly turn: Float64Array
   private readonly tgt: Float64Array
   private readonly visc: Float64Array
   private readonly nor: Float64Array
@@ -734,12 +744,51 @@ export class ClothSim {
       this.conLen = Float64Array.from(keep, (c) => this.conLen[c])
       this.stretchCount = stretch
     }
+    // A fold has a side. The length across a hinge (one triangle's far corner
+    // to the other's) is the same for a fold and for its mirror image, so on
+    // its own it holds a fold either way up. Each bend constraint is given its
+    // hinge, the side its far corner is on at rest, and the length across the
+    // mirror image reached THROUGH flat: as much past the flat length as the
+    // rest length is short of it. Folded the wrong way, the hinge is held to
+    // that, which opens it back to flat, and past flat it is its own fold again.
+    {
+      const C = this.conA.length
+      this.hingeA = new Int32Array(C).fill(-1)
+      this.hingeB = new Int32Array(C)
+      this.conMirror = new Float64Array(C)
+      const hingeOf = new Map<number, number>()
+      for (const [k, opp] of edgeOpp) if (opp.length === 2 && opp[0] !== opp[1]) hingeOf.set(opp[0] < opp[1] ? opp[0] * P + opp[1] : opp[1] * P + opp[0], k)
+      for (let c = this.stretchCount; c < C; c++) {
+        const p = this.conA[c], q = this.conB[c]
+        const k = hingeOf.get(p < q ? p * P + q : q * P + p)
+        if (k === undefined) continue
+        const a = Math.floor(k / P), b = k % P
+        const ex = rest[b * 3] - rest[a * 3], ey = rest[b * 3 + 1] - rest[a * 3 + 1], ez = rest[b * 3 + 2] - rest[a * 3 + 2]
+        const el = Math.hypot(ex, ey, ez)
+        if (el < 1e-9) continue
+        const px = rest[p * 3] - rest[a * 3], py = rest[p * 3 + 1] - rest[a * 3 + 1], pz = rest[p * 3 + 2] - rest[a * 3 + 2]
+        const qx = rest[q * 3] - rest[a * 3], qy = rest[q * 3 + 1] - rest[a * 3 + 1], qz = rest[q * 3 + 2] - rest[a * 3 + 2]
+        // along the hinge and off it, each corner: laid flat they are on opposite sides of it
+        const sp = (px * ex + py * ey + pz * ez) / el, sq = (qx * ex + qy * ey + qz * ez) / el
+        const hp = Math.sqrt(Math.max(0, px * px + py * py + pz * pz - sp * sp)), hq = Math.sqrt(Math.max(0, qx * qx + qy * qy + qz * qz - sq * sq))
+        const flat = Math.hypot(sp - sq, hp + hq)
+        const side = (ey * pz - ez * py) * qx + (ez * px - ex * pz) * qy + (ex * py - ey * px) * qz
+        if (side === 0) continue
+        // the hinge's ends in the order that puts the far corner on the positive side
+        this.hingeA[c] = side > 0 ? a : b
+        this.hingeB[c] = side > 0 ? b : a
+        this.conMirror[c] = 2 * flat - this.conLen[c]
+      }
+    }
 
     this.x = new Float64Array(P * 3)
     this.prev = new Float64Array(P * 3)
     this.vel = new Float64Array(P * 3)
     this.target0 = new Float64Array(P * 3)
     this.target1 = new Float64Array(P * 3)
+    this.lin0 = new Float64Array(P * 9)
+    this.lin1 = new Float64Array(P * 9)
+    this.turn = new Float64Array(P * 3)
     this.tgt = new Float64Array(P * 3)
     this.visc = new Float64Array(P * 3)
     this.nor = new Float64Array(P * 3)
@@ -777,6 +826,9 @@ export class ClothSim {
       conB: this.conB,
       conLen: this.conLen,
       stretchCount: this.stretchCount,
+      hingeA: this.hingeA,
+      hingeB: this.hingeB,
+      conMirror: this.conMirror,
       edgeA: this.edgeA,
       edgeB: this.edgeB,
       adjCount: this.adjCount,
@@ -828,6 +880,52 @@ export class ClothSim {
     out[o] = x
     out[o + 1] = y
     out[o + 2] = z
+  }
+
+  /** The 3x3 of every particle's weighted bones in this pose, column major. */
+  private turns(skin: Float32Array, out: Float64Array): void {
+    out.fill(0)
+    for (let p = 0; p < this.particleCount; p++) {
+      const v = this.rep[p]
+      const o = p * 9
+      for (let k = 0; k < 4; k++) {
+        const wi = this.weights[v * 4 + k]
+        if (!wi) continue
+        const w = wi / 255
+        const m = this.joints[v * 4 + k] * 16
+        for (let c = 0; c < 3; c++) for (let r = 0; r < 3; r++) out[o + c * 3 + r] += skin[m + c * 4 + r] * w
+      }
+    }
+  }
+
+  /**
+   * The skeleton's turn around each particle between the two poses: the
+   * rotation in `lin1 * inverse(lin0)`, as axis times angle (its skew half,
+   * which is the sine of the angle: a frame turns far less than a right angle).
+   */
+  private findTurns(): void {
+    const { lin0: a, lin1: b, turn } = this
+    for (let p = 0; p < this.particleCount; p++) {
+      const m = p * 9
+      // inverse(a)'s rows are the cross products of a's columns over its determinant
+      const ax = a[m], ay = a[m + 1], az = a[m + 2]
+      const bx = a[m + 3], by = a[m + 4], bz = a[m + 5]
+      const cx = a[m + 6], cy = a[m + 7], cz = a[m + 8]
+      const r0x = by * cz - bz * cy, r0y = bz * cx - bx * cz, r0z = bx * cy - by * cx
+      const r1x = cy * az - cz * ay, r1y = cz * ax - cx * az, r1z = cx * ay - cy * ax
+      const r2x = ay * bz - az * by, r2y = az * bx - ax * bz, r2z = ax * by - ay * bx
+      const det = ax * r0x + ay * r0y + az * r0z
+      if (Math.abs(det) < 1e-9) {
+        turn[p * 3] = turn[p * 3 + 1] = turn[p * 3 + 2] = 0
+        continue
+      }
+      // M = b * inverse(a): M[r][c] = b col0[r] * r0[c] + b col1[r] * r1[c] + b col2[r] * r2[c]
+      const M = (r: number, cX: number, cY: number, cZ: number) => b[m + r] * cX + b[m + 3 + r] * cY + b[m + 6 + r] * cZ
+      const k = 0.5 / det
+      turn[p * 3] = (M(2, r0y, r1y, r2y) - M(1, r0z, r1z, r2z)) * k
+      turn[p * 3 + 1] = (M(0, r0z, r1z, r2z) - M(2, r0x, r1x, r2x)) * k
+      turn[p * 3 + 2] = (M(1, r0x, r1x, r2x) - M(0, r0y, r1y, r2y)) * k
+    }
   }
 
   private triangleNormals(pos: Float64Array, out: Float64Array): void {
@@ -1284,6 +1382,7 @@ export class ClothSim {
   reset(skin: Float32Array): void {
     this.poseBody(skin)
     this.places(skin, this.target1)
+    this.turns(skin, this.lin0)
     this.target0.set(this.target1)
     this.x.set(this.target1)
     this.vel.fill(0)
@@ -1303,6 +1402,7 @@ export class ClothSim {
     const { x, prev, vel, target0, target1, tgt, maxDist } = this
     this.poseBody(skin)
     this.places(skin, target1)
+    this.turns(skin, this.lin1)
     let moved = 0
     for (let i = 0; i < P * 3; i++) {
       const d = Math.abs(target1[i] - target0[i])
@@ -1313,6 +1413,8 @@ export class ClothSim {
       this.reset(skin)
       return
     }
+    this.findTurns()
+    this.lin0.set(this.lin1)
     // A pose changed while time stands still, or a frame too long to simulate
     // across: the sheet is carried with the skeleton, keeping its shape on it.
     // The solver's step is fixed, so the cloth is the same cloth at any frame
@@ -1350,7 +1452,7 @@ export class ClothSim {
     const drive = this.drive
     const stretchW = o.stretch / h2
     const bendW = o.bend / h2
-    const { conA, conB, conLen, stretchCount, plane, planeA, planeB, planeV, visc } = this
+    const { conA, conB, conLen, stretchCount, plane, planeA, planeB, planeV, visc, hingeA, hingeB, conMirror } = this
     const C = conA.length
     for (let s = 1; s <= N; s++) {
       const u = s / N
@@ -1431,7 +1533,15 @@ export class ClothSim {
         const dz = x[ib + 2] - x[ia + 2]
         const d = Math.sqrt(dx * dx + dy * dy + dz * dz)
         if (d < 1e-9) continue
-        let lam = (d - conLen[c]) / (wa + wb + (c < stretchCount ? stretchW : bendW)) / d
+        let len = conLen[c]
+        if (c >= stretchCount && hingeA[c] >= 0) {
+          // a fold the wrong way up is held to its mirror length, which is past flat
+          const ha = hingeA[c] * 3, hb = hingeB[c] * 3
+          const ex = x[hb] - x[ha], ey = x[hb + 1] - x[ha + 1], ez = x[hb + 2] - x[ha + 2]
+          const px = x[ia] - x[ha], py = x[ia + 1] - x[ha + 1], pz = x[ia + 2] - x[ha + 2]
+          if ((ey * pz - ez * py) * (x[ib] - x[ha]) + (ez * px - ex * pz) * (x[ib + 1] - x[ha + 1]) + (ex * py - ey * px) * (x[ib + 2] - x[ha + 2]) < 0) len = conMirror[c]
+        }
+        let lam = (d - len) / (wa + wb + (c < stretchCount ? stretchW : bendW)) / d
         // Cloth that hugs the body is worn stretched over it: squeezed, it slackens
         // where loose cloth would buckle into a fold.
         if (lam < 0) lam *= 1 - o.slack * Math.max(drive[a], drive[b])
@@ -1493,9 +1603,22 @@ export class ClothSim {
       const invH = 1 / h
       const invDt = 1 / (N * h)
       const follow = o.follow
-      for (let i = 0; i < P * 3; i++) {
-        const vt = (target1[i] - target0[i]) * invDt
-        vel[i] = vt + ((x[i] - prev[i]) * invH * VEL_DAMP - vt) * follow
+      // What a particle's motion is measured against is the skeleton's motion
+      // where the particle IS: its place's, and the turn of the skeleton about
+      // that place carrying the particle's offset round with it. Against the
+      // place's motion alone, cloth on a turning body trails the turn and winds in.
+      const keep = follow * VEL_DAMP
+      const { turn } = this
+      for (let i = 0; i < P * 3; i += 3) {
+        const dx = x[i] - tgt[i]
+        const dy = x[i + 1] - tgt[i + 1]
+        const dz = x[i + 2] - tgt[i + 2]
+        const vx = (target1[i] - target0[i] + turn[i + 1] * dz - turn[i + 2] * dy) * invDt
+        const vy = (target1[i + 1] - target0[i + 1] + turn[i + 2] * dx - turn[i] * dz) * invDt
+        const vz = (target1[i + 2] - target0[i + 2] + turn[i] * dy - turn[i + 1] * dx) * invDt
+        vel[i] = vx + ((x[i] - prev[i]) * invH - vx) * keep
+        vel[i + 1] = vy + ((x[i + 1] - prev[i + 1]) * invH - vy) * keep
+        vel[i + 2] = vz + ((x[i + 2] - prev[i + 2]) * invH - vz) * keep
       }
       if (o.damping > 0) {
         visc.fill(0)
