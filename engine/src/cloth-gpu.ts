@@ -8,9 +8,16 @@
 //   place     each particle's place on the body or under its own bones
 //   carry     a reset, a cut or a frame too long: the sheet goes with its places
 //   planes    the point of the body's surface nearest each free particle
+//   grid      the sheet's triangles in a grid by their middles (four passes:
+//             gridClear, gridCount, gridStart, gridFill)
+//   contacts  from it, the cloth triangles near each particle that the rest
+//             shape gives a side: what it is kept off, and told to each
+//             triangle's corners
 //   N times   predict (damping, gravity, drive, freedom, collision)
 //             relax   the stretch and bend constraints, K Jacobi sweeps
-//             finish  (collision, layers, velocity)
+//             land    (collision: where the body leaves each particle)
+//             touch   (each contact's correction, and how much of it is motion)
+//             finish  (layers, contacts, velocity)
 //   normals   the sheet's own
 //   write     positions and normals into the model's vertex buffer in bind
 //             space, so the skinning that draws it lands where it simulated
@@ -19,9 +26,16 @@
 // corrections, where the CPU solver walks them in order: the same cloth, summed
 // in parallel.
 
-import { type ClothSheet, DEEP, JUMP, LAYER_GAP, MARKS, MAX_DT, MAX_STEPS, REACH, VEL_DAMP, WALL_FACING, WALL_REACH } from "./cloth"
+import { type ClothSheet, CONTACT_REACH, CONTACT_REST, CONTACT_RIM, DEEP, JUMP, LAYER_GAP, MARKS, MAX_DT, MAX_STEPS, REACH, VEL_DAMP, WALL_FACING, WALL_REACH } from "./cloth"
 
 /** Jacobi sweeps a substep, and how far each one moves a particle along its summed correction. */
+
+/** Threads that search for one particle's contacts: a divisor of 64. */
+const LANES = 8
+/** Words a triangle of the contact grid's list. */
+const GRID_ENTRY = 16
+/** The contacts a corner is told of: those past it are not met from its side. */
+const TOLD = 8
 
 const FRAME_WGSL = /* wgsl */ `
 struct Frame {
@@ -32,7 +46,9 @@ struct Frame {
   friction: f32, follow: f32, damping: f32, stretchW: f32,
   bendW: f32, slack: f32, omega: f32, sign: f32,
   collide: f32, velDamp: f32, reach2: f32, deep: f32,
-  live: u32, corners: u32, cornerList: u32, pad3: u32,
+  live: u32, corners: u32, cornerList: u32, T: u32,
+  cell: f32, cellMask: u32, cellList: u32, pad5: u32,
+  piece: u32, sides: u32, sideWords: u32, pad4: u32,
 }
 struct Particle {
   pos: vec4f,      // bind position; w: freedom, 0 rides its place
@@ -49,6 +65,9 @@ struct Plane {
   near: vec4u,            // x: the body vertex nearest, y: the facing wall's
   ap2: vec4f, an2: vec4f, // the wall across a gap facing the plane; an2.w: the cloth's thickness each side
   bp2: vec4f, bn2: vec4f, // bp2.w: 1 when there is one
+  con: array<vec4u, 2>,   // the cloth triangles it is kept off this frame, nearest first (x: 0xffffffff none); w: the gap it keeps, signed by its side, as f32 bits
+  hit: array<vec4f, 2>,   // this step, how far each moves it (a corner goes a third of that the other way); w: how much of that is not motion, -1 when it is met
+  told: array<u32, ${TOLD}>, // the contacts with a triangle it is a corner of: the particle kept off it, doubled, plus which of that particle's two (0xffffffff ends the list)
 }
 // Where the skeleton puts a particle, and its weighted bones' 3x3 there (a, b,
 // c: its columns). Their w: how the skeleton turned about the place since the
@@ -92,19 +111,80 @@ fn collideOne(xin: vec3f, prev: vec3f, a: vec3f, na: vec3f, b: vec3f, nb: vec3f,
   }
   return x;
 }
-// out of the nearest surface, and of the wall across a gap from it when there is one
-fn collideAll(xin: vec3f, prev: vec3f, pl: Plane, u: f32, friction: bool) -> vec3f {
-  if (F.collide <= 0.0 || pl.bp.w == 0.0) { return xin; }
-  let wall = pl.bp2.w != 0.0;
-  let thick = select(F.thick, pl.an2.w, wall);
-  var x = collideOne(xin, prev, pl.ap.xyz, pl.an.xyz, pl.bp.xyz, pl.bn.xyz, thick, u, friction);
-  if (wall) { x = collideOne(x, prev, pl.ap2.xyz, pl.an2.xyz, pl.bp2.xyz, pl.bn2.xyz, thick, u, friction); }
+// particle q out of the nearest surface, and of the wall across a gap from it when there is one
+fn collideAll(xin: vec3f, prev: vec3f, q: u32, u: f32, friction: bool) -> vec3f {
+  if (F.collide <= 0.0 || planes[q].bp.w == 0.0) { return xin; }
+  let wall = planes[q].bp2.w != 0.0;
+  var thick = F.thick;
+  if (wall) { thick = planes[q].an2.w; }
+  var x = collideOne(xin, prev, planes[q].ap.xyz, planes[q].an.xyz, planes[q].bp.xyz, planes[q].bn.xyz, thick, u, friction);
+  if (wall) { x = collideOne(x, prev, planes[q].ap2.xyz, planes[q].an2.xyz, planes[q].bp2.xyz, planes[q].bn2.xyz, thick, u, friction); }
   return x;
 }
-fn collide(xin: vec3f, prev: vec3f, pl: Plane, u: f32) -> vec3f {
-  return collideAll(xin, prev, pl, u, true);
+fn collide(xin: vec3f, prev: vec3f, q: u32, u: f32) -> vec3f {
+  return collideAll(xin, prev, q, u, true);
 }
 `
+
+const CLOSEST_WGSL = /* wgsl */ `
+// Closest point of triangle abc to p, as weights (Ericson).
+fn closest(a: vec3f, b: vec3f, c: vec3f, p: vec3f) -> vec3f {
+  let ab = b - a;
+  let ac = c - a;
+  let ap = p - a;
+  let d1 = dot(ab, ap);
+  let d2 = dot(ac, ap);
+  if (d1 <= 0.0 && d2 <= 0.0) { return vec3f(1.0, 0.0, 0.0); }
+  let bp = p - b;
+  let d3 = dot(ab, bp);
+  let d4 = dot(ac, bp);
+  if (d3 >= 0.0 && d4 <= d3) { return vec3f(0.0, 1.0, 0.0); }
+  let vc = d1 * d4 - d3 * d2;
+  if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) { let v = d1 / (d1 - d3); return vec3f(1.0 - v, v, 0.0); }
+  let cp = p - c;
+  let d5 = dot(ab, cp);
+  let d6 = dot(ac, cp);
+  if (d6 >= 0.0 && d5 <= d6) { return vec3f(0.0, 0.0, 1.0); }
+  let vb = d5 * d2 - d1 * d6;
+  if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) { let w = d2 / (d2 - d6); return vec3f(1.0 - w, 0.0, w); }
+  let va = d3 * d6 - d5 * d4;
+  if (va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0) { let w = (d4 - d3) / (d4 - d3 + (d5 - d6)); return vec3f(0.0, 1.0 - w, w); }
+  let den = 1.0 / (va + vb + vc);
+  let v = vb * den;
+  let w = vc * den;
+  return vec3f(1.0 - v - w, v, w);
+}
+`
+
+// The contact grid, in one buffer: its first word is how much of the list is
+// taken; then three words a row (how many triangles, where they start in the
+// list, how many are in yet); then the list, a word a triangle (its offset
+// into the sheet's); then a word a particle, how many contacts it has been
+// told of. A cell is hashed onto a row, and rows are given their run of the
+// list in whatever order they ask: the list is as long as the sheet has
+// triangles, so none is ever left out. The contacts pass reads it as plain
+// words, not atomics, so its reads are cached. A triangle in the list is
+// GRID_ENTRY words: its offset, its corners, where they are (f32 bits) and
+// how far they are from its middle: a cell's triangles are ruled out or met
+// from one run of the list, nothing else read (a shirt's buttons are
+// thousands of tiny triangles in one cell, all of them in reach of the
+// cloth under them).
+const GRID_WGSL = /* wgsl */ `
+fn middle(a: vec3f, b: vec3f, c: vec3f) -> vec3f { return (a + b + c) / 3.0; }
+fn cellOf(p: vec3f) -> vec3i { return vec3i(floor(p / F.cell)); }
+fn rowOf(c: vec3i) -> u32 {
+  let u = bitcast<vec3u>(c);
+  return 1u + (((u.x * 73856093u) ^ (u.y * 19349663u) ^ (u.z * 83492791u)) & F.cellMask) * 3u;
+}
+`
+const GRID_ROW_OF_TRIANGLE = /* wgsl */ `
+  if (i >= F.T) { return; }
+  let t = F.pTris + i * 3u;
+  let ta = X[ptopo[t]].xyz;
+  let tb = X[ptopo[t + 1u]].xyz;
+  let tc = X[ptopo[t + 2u]].xyz;
+  let mid = middle(ta, tb, tc);
+  let row = rowOf(cellOf(mid));`
 
 const MAIN = (body: string) => /* wgsl */ `
 @compute @workgroup_size(64)
@@ -270,6 +350,7 @@ fn surfacePoint(tri: u32, w: vec3f, off: vec3f) -> vec3f {
       ["rw", "planes", "array<Plane>"],
     ],
     code:
+      CLOSEST_WGSL +
       /* wgsl */ `
 fn dist2(v: u32, p: vec3f) -> f32 {
   let d = bodyPos[v].xyz - p;
@@ -319,33 +400,6 @@ fn walkFacing(start: u32, p: vec3f, n: vec3f) -> Walk {
   }
   return Walk(cur, best);
 }
-// Closest point of triangle abc to p, as weights (Ericson).
-fn closest(a: vec3f, b: vec3f, c: vec3f, p: vec3f) -> vec3f {
-  let ab = b - a;
-  let ac = c - a;
-  let ap = p - a;
-  let d1 = dot(ab, ap);
-  let d2 = dot(ac, ap);
-  if (d1 <= 0.0 && d2 <= 0.0) { return vec3f(1.0, 0.0, 0.0); }
-  let bp = p - b;
-  let d3 = dot(ab, bp);
-  let d4 = dot(ac, bp);
-  if (d3 >= 0.0 && d4 <= d3) { return vec3f(0.0, 1.0, 0.0); }
-  let vc = d1 * d4 - d3 * d2;
-  if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) { let v = d1 / (d1 - d3); return vec3f(1.0 - v, v, 0.0); }
-  let cp = p - c;
-  let d5 = dot(ab, cp);
-  let d6 = dot(ac, cp);
-  if (d6 >= 0.0 && d5 <= d6) { return vec3f(0.0, 0.0, 1.0); }
-  let vb = d5 * d2 - d1 * d6;
-  if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) { let w = d2 / (d2 - d6); return vec3f(1.0 - w, 0.0, w); }
-  let va = d3 * d6 - d5 * d4;
-  if (va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0) { let w = (d4 - d3) / (d4 - d3 + (d5 - d6)); return vec3f(0.0, 1.0 - w, w); }
-  let den = 1.0 / (va + vb + vc);
-  let v = vb * den;
-  let w = vc * den;
-  return vec3f(1.0 - v - w, v, w);
-}
 ` +
       MAIN(`
   if (i >= F.P) { return; }
@@ -353,6 +407,7 @@ fn closest(a: vec3f, b: vec3f, c: vec3f, p: vec3f) -> vec3f {
   // one that rides the surface too: the skin under it can fold into the body
   // at a bent joint, and it is kept out at the end of the frame
   planes[i].bp2.w = 0.0;
+  planes[i].told = array<u32, ${TOLD}>(${Array(TOLD).fill("NONE").join(", ")});
   let p = X[i].xyz;
   // from where it was last frame, and from the nearest mark: the nearer
   // wins, so a particle caught on the wrong limb finds the right one
@@ -474,6 +529,208 @@ fn closest(a: vec3f, b: vec3f, c: vec3f, p: vec3f) -> vec3f {
   }`),
   },
   {
+    name: "gridClear",
+    bindings: [
+      ["uniform", "F", "Frame"],
+      ["rw", "grid", "array<atomic<u32>>"],
+      ["rw", "toldCount", "array<atomic<u32>>"],
+    ],
+    code: MAIN(`
+  if (i < F.P) { atomicStore(&toldCount[i], 0u); }
+  if (i > F.cellMask) { return; }
+  if (i == 0u) { atomicStore(&grid[0], 0u); }
+  atomicStore(&grid[1u + i * 3u], 0u);
+  atomicStore(&grid[3u + i * 3u], 0u);`),
+  },
+  {
+    name: "gridCount",
+    bindings: [
+      ["uniform", "F", "Frame"],
+      ["ro", "ptopo", "array<u32>"],
+      ["ro", "X", "array<vec4f>"],
+      ["rw", "grid", "array<atomic<u32>>"],
+    ],
+    code: GRID_WGSL + MAIN(GRID_ROW_OF_TRIANGLE + `
+  atomicAdd(&grid[row], 1u);`),
+  },
+  {
+    name: "gridStart",
+    bindings: [
+      ["uniform", "F", "Frame"],
+      ["rw", "grid", "array<atomic<u32>>"],
+    ],
+    code: MAIN(`
+  if (i > F.cellMask) { return; }
+  let n = atomicLoad(&grid[1u + i * 3u]);
+  if (n > 0u) { atomicStore(&grid[2u + i * 3u], atomicAdd(&grid[0], n)); }`),
+  },
+  {
+    name: "gridFill",
+    bindings: [
+      ["uniform", "F", "Frame"],
+      ["ro", "ptopo", "array<u32>"],
+      ["ro", "X", "array<vec4f>"],
+      ["rw", "grid", "array<atomic<u32>>"],
+    ],
+    code: GRID_WGSL + MAIN(GRID_ROW_OF_TRIANGLE + `
+  let at = atomicLoad(&grid[row + 1u]) + atomicAdd(&grid[row + 2u], 1u);
+  let e = F.cellList + at * ${GRID_ENTRY}u;
+  atomicStore(&grid[e], i * 3u);
+  for (var k = 0u; k < 3u; k++) {
+    atomicStore(&grid[e + 1u + k], ptopo[t + k]);
+    atomicStore(&grid[e + 4u + k], bitcast<u32>(ta[k]));
+    atomicStore(&grid[e + 7u + k], bitcast<u32>(tb[k]));
+    atomicStore(&grid[e + 10u + k], bitcast<u32>(tc[k]));
+  }
+  atomicStore(&grid[e + 13u], bitcast<u32>(max(distance(ta, mid), max(distance(tb, mid), distance(tc, mid)))));`),
+  },
+  {
+    // Cloth met while it moves, as ClothSim.findContacts. Each simulated
+    // particle finds the nearest two cloth triangles near it that it is no
+    // corner of and that the rest shape gives a side (its layer triangle has
+    // its own rule): the side it lay on if it lay over that triangle, else the
+    // side its piece lies on. One with no side, or that it is on the far side
+    // of, is not met. The gap it keeps off each is half what the two had at
+    // rest, and no more than LAYER_GAP. Each contact is told to the triangle's
+    // simulated corners, which part from the particle as it does from them: a
+    // corner takes the first TOLD that reach it.
+    name: "contacts",
+    bindings: [
+      ["uniform", "F", "Frame"],
+      ["ro", "ps", "array<Particle>"],
+      ["ro", "cons", "array<u32>"],
+      ["ro", "ptopo", "array<u32>"],
+      ["ro", "X", "array<vec4f>"],
+      ["ro", "grid", "array<u32>"],
+      ["rw", "toldCount", "array<atomic<u32>>"],
+      ["rw", "planes", "array<Plane>"],
+    ],
+    code:
+      CLOSEST_WGSL +
+      GRID_WGSL +
+      /* wgsl */ `
+fn nearest2(a: vec3f, b: vec3f, c: vec3f, p: vec3f) -> f32 {
+  let o = closest(a, b, c, p);
+  let q = a * o.x + b * o.y + c * o.z - p;
+  return dot(q, q);
+}
+// a point's height over a triangle's plane, signed by its winding
+fn heightOver(a: vec3f, b: vec3f, c: vec3f, p: vec3f) -> f32 {
+  let n = cross(b - a, c - a);
+  let l = length(n);
+  return dot(p - a, n) / select(1.0, l, l > 0.0);
+}
+// the side of triangle tri that piece g lies on: two bits a piece, 1 over it, 2 under it
+fn pieceSide(tri: u32, g: u32) -> f32 {
+  let bits = (cons[F.sides + tri * F.sideWords + (g >> 4u)] >> ((g & 15u) * 2u)) & 3u;
+  return select(select(0.0, -1.0, bits == 2u), 1.0, bits == 1u);
+}
+` +
+      /* wgsl */ `
+// The lanes of one particle: each walks every LANES-th triangle of a row, and
+// the first takes the nearest two of all their finds. A particle by a dense
+// patch (buttons) walks thousands; one lane alone would hold the frame up.
+var<workgroup> foundD: array<vec2f, 64>;
+var<workgroup> found: array<vec4u, 128>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocation_index) li: u32) {
+  let slot = gid.x / ${LANES}u;
+  let lane = gid.x % ${LANES}u;
+  let live = slot < F.A;
+  var d = vec2f(1e30);
+  var c0 = vec4u(NONE, 0u, 0u, 0u);
+  var c1 = c0;
+  var i = 0u;
+  if (live) {
+    i = cons[F.live + slot];
+    let s = ps[i];
+    let p = X[i].xyz;
+    let r = s.pos.xyz;
+    let piece = cons[F.piece + i];
+    let home = cellOf(p);
+    for (var k = 0; k < 27; k++) {
+      let cell = home + vec3i(k % 3, (k / 3) % 3, k / 9) - vec3i(1);
+      let row = rowOf(cell);
+      let j0 = grid[row + 1u];
+      let j1 = j0 + grid[row];
+      for (var j = j0 + lane; j < j1; j += ${LANES}u) {
+        let e = F.cellList + j * ${GRID_ENTRY}u;
+        let a = bitcast<vec3f>(vec3u(grid[e + 4u], grid[e + 5u], grid[e + 6u]));
+        let b = bitcast<vec3f>(vec3u(grid[e + 7u], grid[e + 8u], grid[e + 9u]));
+        let c = bitcast<vec3f>(vec3u(grid[e + 10u], grid[e + 11u], grid[e + 12u]));
+        let mid = middle(a, b, c);
+        // another cell's, hashed onto the same row
+        if (any(cellOf(mid) != cell)) { continue; }
+        // too far for any of it to be in reach
+        if (distance(p, mid) - bitcast<f32>(grid[e + 13u]) > ${CONTACT_REACH * 1.001}) { continue; }
+        let tOff = grid[e];
+        let q = vec3u(grid[e + 1u], grid[e + 2u], grid[e + 3u]);
+        if (any(q == vec3u(i)) || all(q == s.layer.xyz)) { continue; }
+        let d2 = nearest2(a, b, c, p);
+        if (d2 >= ${CONTACT_REACH * CONTACT_REACH} || d2 >= d.y) { continue; }
+        let ra = ps[q.x].pos.xyz;
+        let rb = ps[q.y].pos.xyz;
+        let rc = ps[q.z].pos.xyz;
+        let r2 = nearest2(ra, rb, rc, r);
+        let gap = min(${LAYER_GAP}, sqrt(r2) * 0.5);
+        if (gap < 1e-4) { continue; }
+        var side = 0.0;
+        if (r2 < ${CONTACT_REST * CONTACT_REST}) {
+          let h0 = heightOver(ra, rb, rc, r);
+          if (h0 * h0 >= r2 * 0.5) { side = select(1.0, -1.0, h0 < 0.0); }
+        }
+        if (side == 0.0) { side = pieceSide(tOff / 3u, piece); }
+        if (side == 0.0) { continue; }
+        // on the far side of its side: never held there
+        if (select(1.0, -1.0, heightOver(a, b, c, p) < 0.0) != side) { continue; }
+        let con = vec4u(q, bitcast<u32>(gap * side));
+        if (d2 < d.x) {
+          c1 = c0;
+          c0 = con;
+          d = vec2f(d2, d.x);
+        } else {
+          c1 = con;
+          d.y = d2;
+        }
+      }
+    }
+  }
+  foundD[li] = d;
+  found[li * 2u] = c0;
+  found[li * 2u + 1u] = c1;
+  workgroupBarrier();
+  if (!live || lane != 0u) { return; }
+  for (var l = 1u; l < ${LANES}u; l++) {
+    for (var k = 0u; k < 2u; k++) {
+      let d2 = foundD[li + l][k];
+      if (d2 >= d.y) { break; }
+      let con = found[(li + l) * 2u + k];
+      if (d2 < d.x) {
+        c1 = c0;
+        c0 = con;
+        d = vec2f(d2, d.x);
+      } else {
+        c1 = con;
+        d.y = d2;
+      }
+    }
+  }
+  planes[i].con = array<vec4u, 2>(c0, c1);
+  for (var k = 0u; k < 2u; k++) {
+    var con = c0;
+    if (k == 1u) { con = c1; }
+    if (con.x == NONE) { break; }
+    for (var e = 0u; e < 3u; e++) {
+      let q = con[e];
+      if (ps[q].pos.w == 0.0) { continue; }
+      let n = atomicAdd(&toldCount[q], 1u);
+      if (n < ${TOLD}u) { planes[q].told[n] = i * 2u + k; }
+    }
+  }
+}
+`,
+  },
+  {
     name: "predict",
     bindings: [
       ["uniform", "F", "Frame"],
@@ -512,7 +769,7 @@ fn closest(a: vec3f, b: vec3f, c: vec3f, p: vec3f) -> vec3f {
   let d = x - tg;
   let d2 = dot(d, d);
   if (d2 > md * md) { x = tg + d * (md / sqrt(d2)); }
-  XA[i] = vec4f(collide(x, prev, planes[i], (U.at / f32(F.N))), 1.0);`),
+  XA[i] = vec4f(collide(x, prev, i, (U.at / f32(F.N))), 1.0);`),
   },
   {
     // One batch of constraints that share no simulated particle, each solved
@@ -568,6 +825,96 @@ fn closest(a: vec3f, b: vec3f, c: vec3f, p: vec3f) -> vec3f {
   if (wb > 0.0) { XA[b] = vec4f(xb - dv * lam, 1.0); }`),
   },
   {
+    // Where the body leaves each particle this step: out of its planes, and one
+    // that rides the body at its place. w: 1 when it is simulated.
+    name: "land",
+    bindings: [
+      ["uniform", "F", "Frame"],
+      ["step", "U", "Step"],
+      ["ro", "ps", "array<Particle>"],
+      ["ro", "X", "array<vec4f>"],
+      ["rw", "XA", "array<vec4f>"],
+      ["ro", "target0", "array<Place>"],
+      ["ro", "target1", "array<Place>"],
+      ["ro", "planes", "array<Plane>"],
+    ],
+    code:
+      COLLIDE_WGSL +
+      MAIN(`
+  if (i >= F.P) { return; }
+  let u = U.at / f32(F.N);
+  if (ps[i].pos.w == 0.0) {
+    XA[i] = vec4f(mix(target0[i].pos.xyz, target1[i].pos.xyz, u), 0.0);
+    return;
+  }
+  XA[i] = vec4f(collide(XA[i].xyz, X[i].xyz, i, u), 1.0);`),
+  },
+  {
+    // Each contact of a particle this step, as ClothSim.solveContacts meets it,
+    // from where the land pass left the cloth: under its gap over the
+    // triangle's plane, and over the triangle or a little past its edges, the
+    // particle parts from it by its share and each simulated corner a third of
+    // that the other way. Of the correction, what stops the two closing this
+    // step is motion; the rest only puts them where they should be, and is no
+    // one's speed. Worked out once here, so the particle and the corners it is
+    // told to in finish take the same one.
+    name: "touch",
+    bindings: [
+      ["uniform", "F", "Frame"],
+      ["ro", "cons", "array<u32>"],
+      ["ro", "X", "array<vec4f>"],
+      ["ro", "XA", "array<vec4f>"],
+      ["ro", "target0", "array<Place>"],
+      ["ro", "target1", "array<Place>"],
+      ["rw", "planes", "array<Plane>"],
+    ],
+    code:
+      /* wgsl */ `
+// how far a particle moved this step: one that rides the body as its place does
+fn stepOf(q: u32) -> vec3f {
+  if (XA[q].w == 0.0) { return (target1[q].pos.xyz - target0[q].pos.xyz) / f32(F.N); }
+  return XA[q].xyz - X[q].xyz;
+}
+fn hitOf(con: vec4u, i: u32) -> vec4f {
+  let none = vec4f(0.0, 0.0, 0.0, -1.0);
+  if (con.x == NONE) { return none; }
+  let a = XA[con.x];
+  let b = XA[con.y];
+  let c = XA[con.z];
+  let u = b.xyz - a.xyz;
+  let v = c.xyz - a.xyz;
+  let n = cross(u, v);
+  let l = length(n);
+  if (l <= 1e-12) { return none; }
+  let nn = n / l;
+  let gap = bitcast<f32>(con.w);
+  let sd = select(1.0, -1.0, gap < 0.0);
+  let m = XA[i].xyz - a.xyz;
+  let up = dot(m, nn) * sd;
+  if (up >= abs(gap)) { return none; }
+  // where it is over the triangle's plane, in the triangle's weights
+  let q = m - nn * (up * sd);
+  let d00 = dot(u, u);
+  let d01 = dot(u, v);
+  let d11 = dot(v, v);
+  let d20 = dot(q, u);
+  let d21 = dot(q, v);
+  let den = d00 * d11 - d01 * d01;
+  let wv = (d11 * d20 - d01 * d21) / den;
+  let ww = (d00 * d21 - d01 * d20) / den;
+  if (wv < ${-CONTACT_RIM} || ww < ${-CONTACT_RIM} || wv + ww > ${1 + CONTACT_RIM}) { return none; }
+  let lack = abs(gap) - up;
+  // how far the two closed this step, the particle against the point of the triangle under it
+  let r = stepOf(i) - stepOf(con.x) * (1.0 - wv - ww) - stepOf(con.y) * wv - stepOf(con.z) * ww;
+  let closing = max(0.0, -dot(r, nn) * sd);
+  return vec4f(nn * (lack * sd / (1.0 + (a.w + b.w + c.w) / 9.0)), select(1.0 - closing / lack, 0.0, closing >= lack));
+}
+` +
+      MAIN_ACTIVE(`
+  let con = planes[i].con;
+  planes[i].hit = array<vec4f, 2>(hitOf(con[0], i), hitOf(con[1], i));`),
+  },
+  {
     name: "finish",
     bindings: [
       ["uniform", "F", "Frame"],
@@ -582,15 +929,9 @@ fn closest(a: vec3f, b: vec3f, c: vec3f, p: vec3f) -> vec3f {
       ["ro", "cons", "array<u32>"],
     ],
     code:
-      COLLIDE_WGSL +
       /* wgsl */ `
-// where a particle is in this step: one that rides the body is at its place,
-// another where the body leaves it
-fn placed(q: u32) -> vec3f {
-  if (ps[q].pos.w == 0.0) { return mix(target0[q].pos.xyz, target1[q].pos.xyz, U.at / f32(F.N)); }
-  let xin = Xin[q].xyz;
-  return collideAll(xin, xin, planes[q], U.at / f32(F.N), false);
-}
+// where a particle is in this step (the land pass)
+fn placed(q: u32) -> vec3f { return Xin[q].xyz; }
 // A particle that lies over other cloth keeps to its side of it: the two part
 // between them, the particle one way and the triangle's corners the other,
 // each by its share, and cloth that rides the body does not move. For the rule
@@ -626,7 +967,7 @@ fn layerPush(q: u32, xq: vec3f) -> Layer {
 ` +
       MAIN_ACTIVE(`
   let prev = X[i].xyz;
-  var x = collide(Xin[i].xyz, prev, planes[i], (U.at / f32(F.N)));
+  var x = Xin[i].xyz;
   // layers, last, so nothing after them puts a particle back through: its own
   // rule, and those of the particles that lie over a triangle it is a corner
   // of, each constraint met alone and the particle taking their mean
@@ -643,6 +984,28 @@ fn layerPush(q: u32, xq: vec3f) -> Layer {
     met += r.met;
   }
   if (met > 0.0) { x += push / met; still /= met; }
+  // then the cloth met this frame (the touch pass), the same way: its own
+  // contacts, and those it was told of, a corner going a third of the way
+  var touch = vec3f(0.0);
+  var held = vec3f(0.0);
+  var hits = 0.0;
+  for (var k = 0u; k < 2u; k++) {
+    let r = planes[i].hit[k];
+    if (r.w < 0.0) { continue; }
+    touch += r.xyz;
+    held += r.xyz * r.w;
+    hits += 1.0;
+  }
+  for (var k = 0u; k < ${TOLD}u; k++) {
+    let e = planes[i].told[k];
+    if (e == NONE) { break; }
+    let r = planes[e >> 1u].hit[e & 1u];
+    if (r.w < 0.0) { continue; }
+    touch -= r.xyz / 3.0;
+    held -= r.xyz * (r.w / 3.0);
+    hits += 1.0;
+  }
+  if (hits > 0.0) { x += touch / hits; still += held / hits; }
   // What a particle's motion is measured against is the skeleton's motion
   // where the particle IS: its place's, and the turn of the skeleton about
   // that place carrying the particle's offset round with it. Against the
@@ -747,7 +1110,7 @@ function passSource(pass: Pass): string {
   return FRAME_WGSL + `struct Step { at: f32, a: f32, b: f32, c: f32 }\nstruct Batch { base: u32, count: u32, p0: u32, p1: u32 }\n` + decl + pass.code
 }
 
-const FRAME_WORDS = 32
+const FRAME_WORDS = 40
 const STEP_STRIDE = 256
 
 /** The pipelines, made once a device. */
@@ -788,6 +1151,9 @@ export function clothPassSources(): Record<string, string> {
   return Object.fromEntries(PASSES.map((p) => [p.name, passSource(p)]))
 }
 
+/** Words a particle of the planes buffer: the Plane struct. */
+const PLANE_WORDS = 52 + TOLD
+
 /** Rows of `start[i]..start[i+1]` into `list`, from pairs (row, value). */
 function rows(count: number, pairs: number[], width: number): { start: Uint32Array; list: Uint32Array } {
   const start = new Uint32Array(count + 1)
@@ -824,7 +1190,7 @@ export class ClothGpu {
   /** How many particles are simulated. */
   private readonly active: number
   private readonly substeps: number
-  private readonly counts: { S: number; P: number; R: number }
+  private readonly counts: { S: number; P: number; R: number; T: number; cells: number }
   private parity = 0
   private frame = 0
   private started = false
@@ -846,7 +1212,7 @@ export class ClothGpu {
     const R = t.verts.length
     const N = Math.max(1, Math.round(o.substeps))
     this.substeps = N
-    this.counts = { S, P, R }
+    const T = t.tris.length / 3
 
     const make = (label: string, data: ArrayBufferView<ArrayBuffer> | number, usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST) => {
       const size = typeof data === "number" ? data : data.byteLength
@@ -994,12 +1360,23 @@ export class ClothGpu {
     for (let p = 0; p < P; p++) if (t.layerTri[p * 3] >= 0) for (let k = 0; k < 3; k++) cornerPairs.push(t.layerTri[p * 3 + k], p)
     const corner = rows(P, cornerPairs, 1)
     const cornersAt = activeAt + Math.max(active.length, 1)
-    const consData = new Uint32Array(cornersAt + P + 1 + Math.max(corner.list.length, 1))
+    // and each particle's piece, and by triangle the side of it each piece lies
+    // on, two bits a piece (1 over it, 2 under it), sixteen pieces a word
+    const pieceAt = cornersAt + P + 1 + Math.max(corner.list.length, 1)
+    const sidesAt = pieceAt + P
+    const sideWords = Math.max(1, Math.ceil(t.pieceCount / 16))
+    const consData = new Uint32Array(sidesAt + Math.max((t.tris.length / 3) * sideWords, 1))
     consData.set(con.start, 0)
     consData.set(con.list, P + 1)
     consData.set(active, activeAt)
     consData.set(corner.start, cornersAt)
     consData.set(corner.list, cornersAt + P + 1)
+    consData.set(t.piece, pieceAt)
+    for (let tri = 0; tri < t.tris.length / 3; tri++)
+      for (let g = 0; g < t.pieceCount; g++) {
+        const sd = t.pieceSide[tri * t.pieceCount + g]
+        if (sd !== 0) consData[sidesAt + tri * sideWords + (g >> 4)] |= (sd > 0 ? 1 : 2) << ((g & 15) * 2)
+      }
     const cons = make("constraints", consData)
 
     // each particle's triangles of the sheet, for its normal
@@ -1050,9 +1427,23 @@ export class ClothGpu {
     const XA = make("positions, predicted", P * 16)
     const V = make("velocities", P * 16)
     const pnor = make("sheet normals", P * 16)
-    this.planesRest = new Uint32Array(P * 36)
-    for (let p = 0; p < P; p++) this.planesRest[p * 36 + 16] = this.planesRest[p * 36 + 17] = t.near0[p]
+    this.planesRest = new Uint32Array(P * PLANE_WORDS)
+    for (let p = 0; p < P; p++) {
+      this.planesRest[p * PLANE_WORDS + 16] = this.planesRest[p * PLANE_WORDS + 17] = t.near0[p]
+      this.planesRest.fill(0xffffffff, p * PLANE_WORDS + 52, (p + 1) * PLANE_WORDS)
+      this.planesRest[p * PLANE_WORDS + 36] = this.planesRest[p * PLANE_WORDS + 40] = 0xffffffff
+      // no contact met: w -1
+      this.planesRest[p * PLANE_WORDS + 47] = this.planesRest[p * PLANE_WORDS + 51] = 0xbf800000
+    }
     this.planesBuffer = make("planes", this.planesRest)
+
+    // the contact grid: as many rows as triangles or more, so few cells share one
+    let cells = 1024
+    while (cells < T) cells *= 2
+    const grid = make("contact grid", (1 + cells * 3 + T * GRID_ENTRY) * 4)
+    // by particle, how many contacts it has been told of
+    const toldCount = make("contact told", P * 4)
+    this.counts = { S, P, R, T, cells }
     const baseOrSpare = base ?? make("no morph base", 16)
 
     this.frameBuffer = make("frame", FRAME_WORDS * 4, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST)
@@ -1066,6 +1457,8 @@ export class ClothGpu {
     u[0] = S; u[1] = P; u[2] = R
     u[4] = vtList; u[5] = bTris; u[6] = P + 1; u[7] = ptList
     u[8] = pTris; u[10] = N; u[11] = marks; u[12] = this.active; u[28] = activeAt; u[29] = cornersAt; u[30] = cornersAt + P + 1
+    u[31] = T; f[32] = t.contactCell; u[33] = cells - 1; u[34] = 1 + cells * 3; u[35] = 0
+    u[36] = pieceAt; u[37] = sidesAt; u[38] = sideWords
     f[15] = o.thickness; f[16] = o.friction; f[17] = o.follow; f[18] = o.damping
     f[21] = o.slack; f[23] = t.normalSign
     f[24] = o.collision; f[25] = VEL_DAMP; f[26] = REACH * REACH; f[27] = DEEP
@@ -1091,7 +1484,7 @@ export class ClothGpu {
         F: this.frameBuffer, U: stepBuffer, skin, bodyVert, topo, ps, cons, ptopo, rv, follow,
         bodyPos: bodyPos[a], bodyNor: bodyNor[a], bodyPos0: bodyPos[b], bodyNor0: bodyNor[b],
         target1: target[a], target0: target[b],
-        X, XA, V, pnor, planes: this.planesBuffer, vb: vertices, base: baseOrSpare,
+        X, XA, V, pnor, planes: this.planesBuffer, grid, toldCount, vb: vertices, base: baseOrSpare,
         Xin: XA, K: batchBuffer, batches,
       }
       this.groups.push(Object.fromEntries(PASSES.filter((p) => p.name !== "relax").map((p) => [p.name, group(p.name, named)])))
@@ -1116,7 +1509,7 @@ export class ClothGpu {
    * submitted.
    */
   encode(encoder: GPUCommandEncoder, dt: number): void {
-    const { S, P, R } = this.counts
+    const { S, P, R, T, cells } = this.counts
     const first = !this.started
     // The solver's step is fixed, so the cloth is the same cloth at any frame
     // rate: a frame runs as many steps as its time holds, the rest kept for the next.
@@ -1161,10 +1554,19 @@ export class ClothGpu {
     const A = this.active
     if (simulate && A > 0) {
       run("planes", P)
+      if (T > 0) {
+        run("gridClear", Math.max(cells, P))
+        run("gridCount", T)
+        run("gridStart", cells)
+        run("gridFill", T)
+        run("contacts", A * LANES)
+      }
       for (let s = 0; s < N; s++) {
         const at = [s * STEP_STRIDE]
         run("predict", A, g.predict, at)
         for (let c = 0; c < this.batchCounts.length; c++) run("relax", this.batchCounts[c], this.relaxGroups[this.parity], [at[0], c * STEP_STRIDE])
+        run("land", P, g.land, at)
+        if (T > 0) run("touch", A, g.touch)
         run("finish", A, g.finish, at)
       }
     }

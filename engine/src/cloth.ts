@@ -97,6 +97,14 @@ const LAYER = 0.125
 const LAYER_APART = 0.375
 /** The most a layer keeps off the one under it: 2 mm. */
 export const LAYER_GAP = 0.025
+/** How near a cloth triangle a particle comes to be kept off it while it moves: 8 mm. */
+export const CONTACT_REACH = 0.1
+/** The triangles a particle is kept off at once. */
+export const CONTACTS = 2
+/** How far past a triangle's edges a particle still lies over it, in the triangle's own weights. */
+export const CONTACT_RIM = 0.15
+/** How near a triangle a particle lay at rest for the side it lay on to be its side of it: 3 cm. */
+export const CONTACT_REST = 0.375
 /**
  * Cloth is a fold over a particle when the way to it along the cloth is more than this many times the way straight
  * across. Round a right-angle bend the way along is at most 1.41 times the way across: beyond that the cloth has
@@ -145,6 +153,20 @@ export class ClothSim {
   private layerTri: Int32Array
   /** By particle: the least it keeps off that triangle, signed by its side, and how far along it the rule holds, squared. */
   private layerGap: Float32Array
+  /** The particles where the model has them. */
+  private readonly rest: Float64Array
+  /** The grid the sheet's triangles are found in each frame: how wide a cell is. */
+  private readonly contactCell: number
+  private readonly contactGrid = new Map<number, number[]>()
+  /** By particle: the triangles it is kept off this frame (offsets into `tris`, -1 none), nearest first, */
+  private readonly contactTri: Int32Array
+  /** and the gap it keeps off each, signed by its side. */
+  private readonly contactGap: Float32Array
+  /** By particle: its piece, the cloth triangles join it to. */
+  private readonly piece: Int32Array
+  private readonly pieceCount: number
+  /** By triangle and piece: the side of the triangle that piece lies on, +1 or -1, 0 unknown. */
+  private readonly pieceSide: Int8Array
   private readonly rep: Int32Array
   private readonly tris: Int32Array
   private readonly normalSign: number
@@ -734,6 +756,17 @@ export class ClothSim {
       this.layerTri = lay.tri
       this.layerGap = lay.gap
     }
+    // Cloth met while it moves: found each frame (findContacts), its sides from the rest shape
+    this.rest = rest
+    this.contactCell = contactCellOf(rest, this.tris)
+    this.contactTri = new Int32Array(P * CONTACTS).fill(-1)
+    this.contactGap = new Float32Array(P * CONTACTS)
+    {
+      const sides = pieceSides(rest, this.tris)
+      this.piece = sides.piece
+      this.pieceCount = sides.count
+      this.pieceSide = sides.side
+    }
 
     // a constraint between two attached particles has nothing to move
     {
@@ -821,6 +854,10 @@ export class ClothSim {
       followW: this.followW,
       layerTri: this.layerTri,
       layerGap: this.layerGap,
+      contactCell: this.contactCell,
+      piece: this.piece,
+      pieceCount: this.pieceCount,
+      pieceSide: this.pieceSide,
       rep: this.rep,
       tris: this.tris,
       normalSign: this.normalSign,
@@ -1381,6 +1418,146 @@ export class ClothSim {
   }
 
   /** The sheet where the skeleton has it, at rest. */
+  /**
+   * Cloth met while it moves. Once a frame, each simulated particle finds the
+   * nearest CONTACTS cloth triangles within CONTACT_REACH that it is no corner
+   * of and that can say which side of them it belongs on (its layer triangle
+   * has its own rule). The gap it keeps off each is half what the two had at
+   * rest, and no more than LAYER_GAP: a crease's own neighbours and stacked
+   * pleats are not forced apart. The side is fixed by the rest shape: the one
+   * it lay on if it lay over that triangle within CONTACT_REST, else the side
+   * its piece lies on (pieceSides). A triangle with no fixed side is not met:
+   * a side taken from where the particle is now holds a crossing made last
+   * frame, and tangles. One found on the far side of its fixed side is not met
+   * either: the rest shape only refuses, it is free to come back by the
+   * cloth's own forces, and dragging it through would throw it, and make a
+   * crossing of a soft fold that is merely the other way in. Triangles are
+   * looked up in a grid by their middles.
+   */
+  private findContacts(): void {
+    const P = this.particleCount
+    const { tris, x, rest, contactCell: cell, contactGrid: grid, contactTri, contactGap, layerTri: lt, piece, pieceCount: K, pieceSide } = this
+    const M = CONTACTS
+    grid.clear()
+    const key = (i: number, j: number, k: number) => ((i + 1024) * 2048 + (j + 1024)) * 2048 + (k + 1024)
+    for (let t = 0; t < tris.length; t += 3) {
+      const a = tris[t] * 3, b = tris[t + 1] * 3, c = tris[t + 2] * 3
+      const at = key(Math.floor((x[a] + x[b] + x[c]) / 3 / cell), Math.floor((x[a + 1] + x[b + 1] + x[c + 1]) / 3 / cell), Math.floor((x[a + 2] + x[b + 2] + x[c + 2]) / 3 / cell))
+      const list = grid.get(at)
+      if (list) list.push(t)
+      else grid.set(at, [t])
+    }
+    const uv = new Float64Array(2)
+    const reach2 = CONTACT_REACH * CONTACT_REACH
+    const best = new Float64Array(M)
+    contactTri.fill(-1)
+    for (let p = 0; p < P; p++) {
+      if (this.maxDist[p] === 0) continue
+      const i = p * 3
+      best.fill(Infinity)
+      const ci = Math.floor(x[i] / cell), cj = Math.floor(x[i + 1] / cell), ck = Math.floor(x[i + 2] / cell)
+      for (let gi = ci - 1; gi <= ci + 1; gi++)
+        for (let gj = cj - 1; gj <= cj + 1; gj++)
+          for (let gk = ck - 1; gk <= ck + 1; gk++) {
+            const list = grid.get(key(gi, gj, gk))
+            if (!list) continue
+            for (const t of list) {
+              const qa = tris[t], qb = tris[t + 1], qc = tris[t + 2]
+              if (qa === p || qb === p || qc === p) continue
+              if (lt[i] === qa && lt[i + 1] === qb && lt[i + 2] === qc) continue
+              const a = qa * 3, b = qb * 3, c = qc * 3
+              const d2 = nearOnTriangle(x, a, b, c, x[i], x[i + 1], x[i + 2], uv)
+              if (d2 >= reach2 || d2 >= best[M - 1]) continue
+              const r2 = nearOnTriangle(rest, a, b, c, rest[i], rest[i + 1], rest[i + 2], uv)
+              const gap = Math.min(LAYER_GAP, Math.sqrt(r2) / 2)
+              if (gap < 1e-4) continue
+              let side = 0
+              if (r2 < CONTACT_REST * CONTACT_REST) {
+                const h0 = heightOver(rest, a, b, c, rest[i], rest[i + 1], rest[i + 2])
+                if (h0 * h0 >= r2 * 0.5) side = h0 < 0 ? -1 : 1
+              }
+              if (side === 0) side = pieceSide[(t / 3) * K + piece[p]]
+              if (side === 0) continue
+              // on the far side of its side: never held there
+              if ((heightOver(x, a, b, c, x[i], x[i + 1], x[i + 2]) < 0 ? -1 : 1) !== side) continue
+              let s = M - 1
+              for (; s > 0 && best[s - 1] > d2; s--) {
+                best[s] = best[s - 1]
+                contactTri[p * M + s] = contactTri[p * M + s - 1]
+                contactGap[p * M + s] = contactGap[p * M + s - 1]
+              }
+              best[s] = d2
+              contactTri[p * M + s] = t
+              contactGap[p * M + s] = gap * side
+            }
+          }
+    }
+  }
+
+  /**
+   * Each contact, met as a layer is: a particle under its gap over a
+   * triangle's plane, and over the triangle or a little past its edges, parts
+   * from it, the particle one way and the triangle's corners the other, each by
+   * its share. Cloth that rides the body does not move. Of the correction, what
+   * stops the two closing this step is motion; the rest only puts them where
+   * they should be, and is no one's speed: pressed together by the body, cloth
+   * asked for a gap it cannot have would otherwise be thrown each step.
+   */
+  private solveContacts(): void {
+    const P = this.particleCount
+    const { tris, x, prev, contactTri, contactGap, maxDist } = this
+    for (let p = 0; p < P; p++)
+      for (let s = 0; s < CONTACTS; s++) {
+        const t = contactTri[p * CONTACTS + s]
+        if (t < 0) continue
+        const a = tris[t] * 3, b = tris[t + 1] * 3, c = tris[t + 2] * 3
+        const ux = x[b] - x[a], uy = x[b + 1] - x[a + 1], uz = x[b + 2] - x[a + 2]
+        const vx = x[c] - x[a], vy = x[c + 1] - x[a + 1], vz = x[c + 2] - x[a + 2]
+        let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx
+        const nl = Math.hypot(nx, ny, nz)
+        if (nl < 1e-12) continue
+        nx /= nl; ny /= nl; nz /= nl
+        const i = p * 3
+        const px = x[i] - x[a], py = x[i + 1] - x[a + 1], pz = x[i + 2] - x[a + 2]
+        const gap = contactGap[p * CONTACTS + s]
+        const side = gap < 0 ? -1 : 1
+        const up = (px * nx + py * ny + pz * nz) * side
+        const need = Math.abs(gap)
+        if (up >= need) continue
+        // where it is over the triangle's plane, in the triangle's weights
+        const qx = px - up * side * nx, qy = py - up * side * ny, qz = pz - up * side * nz
+        const d00 = ux * ux + uy * uy + uz * uz, d01 = ux * vx + uy * vy + uz * vz, d11 = vx * vx + vy * vy + vz * vz
+        const d20 = qx * ux + qy * uy + qz * uz, d21 = qx * vx + qy * vy + qz * vz
+        const den = d00 * d11 - d01 * d01
+        const wv = (d11 * d20 - d01 * d21) / den, ww = (d00 * d21 - d01 * d20) / den
+        if (wv < -CONTACT_RIM || ww < -CONTACT_RIM || wv + ww > 1 + CONTACT_RIM) continue
+        const wa = maxDist[a / 3] !== 0 ? 1 : 0
+        const wb = maxDist[b / 3] !== 0 ? 1 : 0
+        const wc = maxDist[c / 3] !== 0 ? 1 : 0
+        const lack = need - up
+        const push = (lack * side) / (1 + (wa + wb + wc) / 9)
+        const back = push / 3
+        // how far the two closed this step, the particle against the point of the triangle under it
+        const wl = 1 - wv - ww
+        const rx = x[i] - prev[i] - (x[a] - prev[a]) * wl - (x[b] - prev[b]) * wv - (x[c] - prev[c]) * ww
+        const ry = x[i + 1] - prev[i + 1] - (x[a + 1] - prev[a + 1]) * wl - (x[b + 1] - prev[b + 1]) * wv - (x[c + 1] - prev[c + 1]) * ww
+        const rz = x[i + 2] - prev[i + 2] - (x[a + 2] - prev[a + 2]) * wl - (x[b + 2] - prev[b + 2]) * wv - (x[c + 2] - prev[c + 2]) * ww
+        const closing = Math.max(0, -(rx * nx + ry * ny + rz * nz) * side)
+        if (closing < lack) {
+          const still = 1 - closing / lack
+          const sp = push * still, sb = back * still
+          prev[i] += nx * sp; prev[i + 1] += ny * sp; prev[i + 2] += nz * sp
+          if (wa) { prev[a] -= nx * sb; prev[a + 1] -= ny * sb; prev[a + 2] -= nz * sb }
+          if (wb) { prev[b] -= nx * sb; prev[b + 1] -= ny * sb; prev[b + 2] -= nz * sb }
+          if (wc) { prev[c] -= nx * sb; prev[c + 1] -= ny * sb; prev[c + 2] -= nz * sb }
+        }
+        x[i] += nx * push; x[i + 1] += ny * push; x[i + 2] += nz * push
+        if (wa) { x[a] -= nx * back; x[a + 1] -= ny * back; x[a + 2] -= nz * back }
+        if (wb) { x[b] -= nx * back; x[b + 1] -= ny * back; x[b + 2] -= nz * back }
+        if (wc) { x[c] -= nx * back; x[c + 1] -= ny * back; x[c + 2] -= nz * back }
+      }
+  }
+
   reset(skin: Float32Array): void {
     this.poseBody(skin)
     this.places(skin, this.target1)
@@ -1442,6 +1619,7 @@ export class ClothSim {
     }
     this.frame++
     this.findPlanes()
+    this.findContacts()
     const collides = this.options.collision > 0
 
     const o = this.options
@@ -1614,6 +1792,7 @@ export class ClothSim {
           }
         }
       }
+      this.solveContacts()
 
       const invH = 1 / h
       const invDt = 1 / (N * h)
@@ -2634,6 +2813,152 @@ function nearOnTriangle(P3: Float64Array, a: number, b: number, c: number, px: n
   uv[1] = v
   const ex = apx - abx * u - acx * v, ey = apy - aby * u - acy * v, ez = apz - abz * u - acz * v
   return ex * ex + ey * ey + ez * ez
+}
+
+/** A point's height over triangle a, b, c's plane (offsets into `P3`), signed by its winding. */
+function heightOver(P3: Float64Array, a: number, b: number, c: number, px: number, py: number, pz: number): number {
+  const ux = P3[b] - P3[a], uy = P3[b + 1] - P3[a + 1], uz = P3[b + 2] - P3[a + 2]
+  const vx = P3[c] - P3[a], vy = P3[c + 1] - P3[a + 1], vz = P3[c + 2] - P3[a + 2]
+  const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx
+  const nl = Math.hypot(nx, ny, nz) || 1
+  return ((px - P3[a]) * nx + (py - P3[a + 1]) * ny + (pz - P3[a + 2]) * nz) / nl
+}
+
+/**
+ * How wide a cell of the contact grid is. A triangle is kept in the cell its
+ * middle is in, and a particle looks in the cells round its own: so a cell is
+ * as wide as a triangle reaches from its middle (all but the largest twentieth
+ * of them) and the search.
+ */
+function contactCellOf(rest: Float64Array, tris: Int32Array): number {
+  const reach: number[] = []
+  for (let t = 0; t < tris.length; t += 3) {
+    let far = 0
+    for (let e = 0; e < 3; e++) {
+      let d2 = 0
+      for (let k = 0; k < 3; k++) d2 += (rest[tris[t + e] * 3 + k] - (rest[tris[t] * 3 + k] + rest[tris[t + 1] * 3 + k] + rest[tris[t + 2] * 3 + k]) / 3) ** 2
+      far = Math.max(far, Math.sqrt(d2))
+    }
+    reach.push(far)
+  }
+  reach.sort((a, b) => a - b)
+  return (reach.length ? reach[Math.floor(reach.length * 0.95)] : 0) + CONTACT_REACH
+}
+
+/**
+ * Pieces, and which side of each triangle every other piece lies on. A piece
+ * is what triangles join (`piece`, by particle; `count` of them). A triangle
+ * that particles of another piece lay over at rest, within CONTACT_REST, has
+ * that piece on their side of it if they all agree (`side`, by triangle and
+ * piece: +1 or -1, 0 unknown or mixed). The answer then spreads along the
+ * triangle's own piece to the triangles no particle of that piece lay over (a
+ * skirt below the hem of the shorts under it), turned round wherever the cloth
+ * faces the other way from the triangle it came from (a pleat's underlay).
+ */
+function pieceSides(rest: Float64Array, tris: Int32Array): { piece: Int32Array; count: number; side: Int8Array } {
+  const P = rest.length / 3
+  const T = tris.length / 3
+  const par = Int32Array.from({ length: P }, (_, q) => q)
+  const find = (q: number) => {
+    while (par[q] !== q) q = par[q] = par[par[q]]
+    return q
+  }
+  for (let t = 0; t < tris.length; t += 3) {
+    const r = find(tris[t])
+    par[find(tris[t + 1])] = r
+    par[find(tris[t + 2])] = r
+  }
+  const id = new Map<number, number>()
+  const piece = new Int32Array(P)
+  for (let q = 0; q < P; q++) {
+    const r = find(q)
+    if (!id.has(r)) id.set(r, id.size)
+    piece[q] = id.get(r)!
+  }
+  const K = id.size
+  const side = new Int8Array(T * K)
+  if (K < 2) return { piece, count: K, side }
+  const R = CONTACT_REST
+  const key = (i: number, j: number, k: number) => ((i + 1024) * 2048 + (j + 1024)) * 2048 + (k + 1024)
+  const grid = new Map<number, number[]>()
+  for (let q = 0; q < P; q++) {
+    const at = key(Math.floor(rest[q * 3] / R), Math.floor(rest[q * 3 + 1] / R), Math.floor(rest[q * 3 + 2] / R))
+    const list = grid.get(at)
+    if (list) list.push(q)
+    else grid.set(at, [q])
+  }
+  const uv = new Float64Array(2)
+  const mixed = new Uint8Array(T * K)
+  const nrm = new Float64Array(T * 3)
+  for (let t = 0; t < T; t++) {
+    const a = tris[t * 3] * 3, b = tris[t * 3 + 1] * 3, c = tris[t * 3 + 2] * 3
+    const ux = rest[b] - rest[a], uy = rest[b + 1] - rest[a + 1], uz = rest[b + 2] - rest[a + 2]
+    const vx = rest[c] - rest[a], vy = rest[c + 1] - rest[a + 1], vz = rest[c + 2] - rest[a + 2]
+    nrm[t * 3] = uy * vz - uz * vy
+    nrm[t * 3 + 1] = uz * vx - ux * vz
+    nrm[t * 3 + 2] = ux * vy - uy * vx
+    const own = piece[tris[t * 3]]
+    const lo = (k: number) => Math.floor((Math.min(rest[a + k], rest[b + k], rest[c + k]) - R) / R)
+    const hi = (k: number) => Math.floor((Math.max(rest[a + k], rest[b + k], rest[c + k]) + R) / R)
+    for (let gi = lo(0); gi <= hi(0); gi++)
+      for (let gj = lo(1); gj <= hi(1); gj++)
+        for (let gk = lo(2); gk <= hi(2); gk++) {
+          const list = grid.get(key(gi, gj, gk))
+          if (!list) continue
+          for (const q of list) {
+            const g = piece[q]
+            if (g === own || mixed[t * K + g]) continue
+            const r2 = nearOnTriangle(rest, a, b, c, rest[q * 3], rest[q * 3 + 1], rest[q * 3 + 2], uv)
+            if (r2 >= R * R) continue
+            const h0 = heightOver(rest, a, b, c, rest[q * 3], rest[q * 3 + 1], rest[q * 3 + 2])
+            // beside it, not over it
+            if (h0 * h0 < r2 * 0.5) continue
+            const sg = h0 < 0 ? -1 : 1
+            if (side[t * K + g] === 0) side[t * K + g] = sg
+            else if (side[t * K + g] !== sg) {
+              side[t * K + g] = 0
+              mixed[t * K + g] = 1
+            }
+          }
+        }
+  }
+  // along the cloth, from the nearest triangle that knows
+  const edge = new Map<number, number>()
+  const adj = new Int32Array(T * 3).fill(-1)
+  for (let t = 0; t < T; t++)
+    for (let e = 0; e < 3; e++) {
+      const u = tris[t * 3 + e], v = tris[t * 3 + ((e + 1) % 3)]
+      const k = u < v ? u * P + v : v * P + u
+      const o = edge.get(k)
+      if (o === undefined) edge.set(k, t * 3 + e)
+      else {
+        adj[t * 3 + e] = Math.floor(o / 3)
+        adj[o] = t
+      }
+    }
+  const from = new Int32Array(T)
+  for (let g = 0; g < K; g++) {
+    const queue: number[] = []
+    for (let t = 0; t < T; t++)
+      if (side[t * K + g] !== 0) {
+        queue.push(t)
+        from[t] = t
+      }
+    for (let n = 0; n < queue.length; n++) {
+      const t = queue[n]
+      for (let e = 0; e < 3; e++) {
+        const o = adj[t * 3 + e]
+        if (o < 0 || side[o * K + g] !== 0 || mixed[o * K + g] || piece[tris[o * 3]] === g) continue
+        const f = from[t]
+        const dot = nrm[o * 3] * nrm[f * 3] + nrm[o * 3 + 1] * nrm[f * 3 + 1] + nrm[o * 3 + 2] * nrm[f * 3 + 2]
+        if (dot === 0) continue
+        side[o * K + g] = dot < 0 ? -side[f * K + g] : side[f * K + g]
+        from[o] = f
+        queue.push(o)
+      }
+    }
+  }
+  return { piece, count: K, side }
 }
 
 /**
