@@ -19,7 +19,7 @@
 // corrections, where the CPU solver walks them in order: the same cloth, summed
 // in parallel.
 
-import { type ClothSheet, DEEP, JUMP, MARKS, MAX_DT, MAX_STEPS, REACH, VEL_DAMP, WALL_FACING, WALL_REACH } from "./cloth"
+import { type ClothSheet, DEEP, JUMP, LAYER_GAP, MARKS, MAX_DT, MAX_STEPS, REACH, VEL_DAMP, WALL_FACING, WALL_REACH } from "./cloth"
 
 /** Jacobi sweeps a substep, and how far each one moves a particle along its summed correction. */
 
@@ -594,27 +594,34 @@ fn placed(q: u32) -> vec3f {
 // A particle that lies over other cloth keeps to its side of it: the two part
 // between them, the particle one way and the triangle's corners the other,
 // each by its share, and cloth that rides the body does not move. For the rule
-// of particle q at xq: how far it goes (xyz; a corner goes a third of that the
-// other way), and w 1 when the rule is not met.
-fn layerPush(q: u32, xq: vec3f) -> vec4f {
+// of particle q at xq: how far it goes (go; a corner goes a third of that
+// the other way), 1 in met when the rule is not met, and how much of the way
+// is not motion (still): a long way back is put right, not thrown, so of
+// the correction only the gap counts as motion. Far under its triangle a
+// particle is through it, and is not pushed at all.
+struct Layer { go: vec3f, met: f32, still: vec3f }
+fn layerPush(q: u32, xq: vec3f) -> Layer {
+  let none = Layer(vec3f(0.0), 0.0, vec3f(0.0));
   let lay = ps[q].layer;
-  if (lay.x == NONE) { return vec4f(0.0); }
+  if (lay.x == NONE) { return none; }
   let la = placed(lay.x);
   let lb = placed(lay.y);
   let lc = placed(lay.z);
   let ln = cross(lb - la, lc - la);
   let ll = length(ln);
-  if (ll <= 1e-12) { return vec4f(0.0); }
+  if (ll <= 1e-12) { return none; }
   let nn = ln / ll;
   let m = xq - (la + lb + lc) / 3.0;
   let gap = bitcast<f32>(lay.w);
   let sd = select(1.0, -1.0, gap < 0.0);
   let up = dot(m, nn) * sd;
-  if (up >= abs(gap) || dot(m, m) - up * up > bitcast<f32>(ps[q].misc.w)) { return vec4f(0.0); }
+  if (up >= abs(gap) || up <= -F.deep || dot(m, m) - up * up > bitcast<f32>(ps[q].misc.w)) { return none; }
   // the height is over the triangle's middle, a third of each corner
   let w = f32(ps[q].pos.w != 0.0) + (f32(ps[lay.x].pos.w != 0.0) + f32(ps[lay.y].pos.w != 0.0) + f32(ps[lay.z].pos.w != 0.0)) / 9.0;
-  if (w == 0.0) { return vec4f(0.0); }
-  return vec4f(nn * ((abs(gap) - up) * sd / w), 1.0);
+  if (w == 0.0) { return none; }
+  let lack = abs(gap) - up;
+  let go = nn * (lack * sd / w);
+  return Layer(go, 1.0, go * max(1.0 - ${LAYER_GAP} / lack, 0.0));
 }
 ` +
       MAIN_ACTIVE(`
@@ -623,16 +630,19 @@ fn layerPush(q: u32, xq: vec3f) -> vec4f {
   // layers, last, so nothing after them puts a particle back through: its own
   // rule, and those of the particles that lie over a triangle it is a corner
   // of, each constraint met alone and the particle taking their mean
-  var push = layerPush(i, x);
-  var met = push.w;
+  let own = layerPush(i, x);
+  var push = own.go;
+  var still = own.still;
+  var met = own.met;
   let j1 = cons[F.corners + i + 1u];
   for (var j = cons[F.corners + i]; j < j1; j++) {
     let q = cons[F.cornerList + j];
     let r = layerPush(q, placed(q));
-    push -= vec4f(r.xyz / 3.0, 0.0);
-    met += r.w;
+    push -= r.go / 3.0;
+    still -= r.still / 3.0;
+    met += r.met;
   }
-  if (met > 0.0) { x += push.xyz / met; }
+  if (met > 0.0) { x += push / met; still /= met; }
   // What a particle's motion is measured against is the skeleton's motion
   // where the particle IS: its place's, and the turn of the skeleton about
   // that place carrying the particle's offset round with it. Against the
@@ -642,7 +652,7 @@ fn layerPush(q: u32, xq: vec3f) -> vec4f {
   let turn = vec3f(t1.a.w, t1.b.w, t1.c.w);
   let vt = (t1.pos.xyz - t0 + cross(turn, x - mix(t0, t1.pos.xyz, U.at / f32(F.N)))) / (F.h * f32(F.N));
   X[i] = vec4f(x, 1.0);
-  V[i] = vec4f(vt + ((x - prev) / F.h - vt) * (F.follow * F.velDamp), 0.0);`),
+  V[i] = vec4f(vt + ((x - still - prev) / F.h - vt) * (F.follow * F.velDamp), 0.0);`),
   },
   {
     name: "normals",
